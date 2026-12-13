@@ -7,6 +7,7 @@ import coil3.SingletonImageLoader
 import com.alchemistaloha.xflow.core.util.AppLogger
 import com.alchemistaloha.xflow.data.client.TwitterAccount
 import com.alchemistaloha.xflow.data.db.Repository
+import com.alchemistaloha.xflow.data.feed.FeedStore
 import com.alchemistaloha.xflow.data.settings.SettingsStore
 import com.alchemistaloha.xflow.data.settings.ViewerPrefs
 import com.alchemistaloha.xflow.player.MediaCache
@@ -14,6 +15,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -28,22 +31,39 @@ class XFlowApp : Application(), SingletonImageLoader.Factory {
                 "package=$packageName sdk=${android.os.Build.VERSION.SDK_INT} device=${android.os.Build.MODEL}",
         )
 
-        // Same start-up order as the Flutter main(): settings, database, saved account.
-        // Each step is on its own: a failure in one is logged and the app still opens
-        // (worst case: default settings, or the login screen).
+        // Cold start is on the critical path to the first post: settings,
+        // viewer prefs and the database open in parallel; the account needs
+        // the database. As soon as settings + account are known the feed
+        // starts (restoring its snapshot and fetching fresh posts behind it)
+        // and the UI opens. Counts for the log line no longer gate anything.
         AppGraph.scope.launch {
-            step("settings") { withContext(Dispatchers.IO) { SettingsStore.init(this@XFlowApp) } }
-            step("viewer settings") { withContext(Dispatchers.IO) { ViewerPrefs.init() } }
-            step("database") { Repository.open() }
-            step("account") { TwitterAccount.init() }
-            step("summary") {
-                AppLogger.log(
-                    "XFLOW: Start-up done. loggedIn=${TwitterAccount.currentAccount != null} " +
-                        "subscriptions=${Repository.getSubscriptions().size} cachedMedia=${Repository.getCachedMediaCount()} " +
-                        "feedSource=${SettingsStore.state.value.fetchStrategy} settingsLoaded=${SettingsStore.state.value.isInitialized}",
-                )
+            coroutineScope {
+                val settings = async {
+                    step("settings") { withContext(Dispatchers.IO) { SettingsStore.init(this@XFlowApp) } }
+                }
+                val viewer = async {
+                    step("viewer settings") { withContext(Dispatchers.IO) { ViewerPrefs.init() } }
+                }
+                val database = async { step("database") { Repository.open() } }
+                database.await()
+                val account = async { step("account") { TwitterAccount.init() } }
+                settings.await()
+                account.await()
+                viewer.await()
             }
+            // Snapshot first, network behind it; the transaction-id WebView
+            // is already composed at the root and loading in parallel.
+            FeedStore.ensureStarted()
             mutableReady.value = true
+            launch {
+                step("summary") {
+                    AppLogger.log(
+                        "XFLOW: Start-up done. loggedIn=${TwitterAccount.currentAccount != null} " +
+                            "subscriptions=${Repository.getSubscriptions().size} cachedMedia=${Repository.getCachedMediaCount()} " +
+                            "feedSource=${SettingsStore.state.value.fetchStrategy} settingsLoaded=${SettingsStore.state.value.isInitialized}",
+                    )
+                }
+            }
         }
     }
 

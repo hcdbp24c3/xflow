@@ -290,4 +290,31 @@ class ScrubMathExtraTest {
         org.junit.Assert.assertEquals(0.69f, ScrubMath.segmentAlpha(2, 2.5f), 0.001f)
         org.junit.Assert.assertEquals(0.38f, ScrubMath.segmentAlpha(2, 4f), 0.001f)
     }
+
+    @Test
+    fun `bottom bar geometry for gesture and three button navigation`() {
+        // Gesture nav reporting a tiny inset: room is floored at 12dp.
+        org.junit.Assert.assertEquals(12f, BottomEdgeLayout.bottomRoom(0f), 0.001f)
+        org.junit.Assert.assertEquals(12f, BottomEdgeLayout.bottomRoom(8f), 0.001f)
+        org.junit.Assert.assertEquals(74f, BottomEdgeLayout.tabBarTotalHeight(8f), 0.001f)
+        // Feed viewport ends 12dp below the visible edge (scrub guard only).
+        org.junit.Assert.assertEquals(62f, BottomEdgeLayout.feedViewportBottomPadding(8f), 0.001f)
+
+        // Three-button nav reporting a large inset: room follows it.
+        org.junit.Assert.assertEquals(48f, BottomEdgeLayout.bottomRoom(48f), 0.001f)
+        org.junit.Assert.assertEquals(110f, BottomEdgeLayout.tabBarTotalHeight(48f), 0.001f)
+        org.junit.Assert.assertEquals(98f, BottomEdgeLayout.feedViewportBottomPadding(48f), 0.001f)
+
+        // Icon+label live between the guard and the safe bottom, inside the
+        // 62dp bar; the progress line sits 1dp above the visible edge.
+        org.junit.Assert.assertEquals(12f, BottomEdgeLayout.TAB_CONTENT_TOP, 0.001f)
+        org.junit.Assert.assertEquals(54f, BottomEdgeLayout.TAB_CONTENT_BOTTOM, 0.001f)
+        org.junit.Assert.assertEquals(50f, BottomEdgeLayout.TAB_ACTIVE_HEIGHT, 0.001f)
+        org.junit.Assert.assertEquals(1f, BottomEdgeLayout.LINE_ABOVE_EDGE, 0.001f)
+        org.junit.Assert.assertEquals(
+            BottomEdgeLayout.TAB_BAR_HEIGHT,
+            BottomEdgeLayout.TAB_GUARD + BottomEdgeLayout.TAB_ACTIVE_HEIGHT,
+            0.001f,
+        )
+    }
 }

@@ -18,6 +18,8 @@ import com.alchemistaloha.xflow.core.model.Account
 import com.alchemistaloha.xflow.core.model.MediaFilter
 import com.alchemistaloha.xflow.core.model.Subscription
 import com.alchemistaloha.xflow.core.model.Tweet
+import com.alchemistaloha.xflow.core.feed.FeedSnapshot
+import com.alchemistaloha.xflow.core.feed.FeedSnapshotLogic
 import com.alchemistaloha.xflow.core.util.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -214,6 +216,9 @@ object Repository {
                 db.delete(tableAccountSubscriptions, "account_key = ?", arrayOf(owner))
                 db.delete(tableAccountSync, "account_key = ?", arrayOf(owner))
             }
+            if (snapshotTable(db)) {
+                db.delete(tableFeedSnapshots, "account_key = ?", arrayOf(AccountLogic.ownerKey(account)))
+            }
         }
         Unit
     }
@@ -227,6 +232,7 @@ object Repository {
                 db.delete(tableAccountSubscriptions, null, null)
                 db.delete(tableAccountSync, null, null)
             }
+            if (snapshotTable(db)) db.delete(tableFeedSnapshots, null, null)
         }
         Unit
     }
@@ -481,6 +487,93 @@ object Repository {
                 "LOWER(REPLACE(screen_name, '@', '')) = ?",
                 arrayOf(AccountLogic.normalizeHandle(screenName)),
             )
+        }
+        Unit
+    }
+
+
+    // ---- feed snapshots ----------------------------------------------------
+    // Last shown feed per account + mode + filters, in an auxiliary table so
+    // the Flutter v10 schema is untouched. This is not the subscription
+    // cache: X-native snapshots contain only that X timeline's own posts.
+
+    private const val tableFeedSnapshots = "feed_snapshots"
+
+    @Volatile private var snapshotReady = false
+
+    private fun snapshotTable(db: SQLiteDatabase): Boolean {
+        if (snapshotReady) return true
+        return try {
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS $tableFeedSnapshots (" +
+                    "snapshot_key TEXT PRIMARY KEY, account_key TEXT NOT NULL, " +
+                    "mode TEXT NOT NULL, filters TEXT NOT NULL, saved_at INTEGER NOT NULL, " +
+                    "cursor_bottom TEXT, payload TEXT NOT NULL)",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_feed_snapshots_account " +
+                    "ON $tableFeedSnapshots (account_key)",
+            )
+            snapshotReady = true
+            true
+        } catch (e: Exception) {
+            AppLogger.log("XFLOW: Could not create $tableFeedSnapshots: $e")
+            false
+        }
+    }
+
+    /** The stored snapshot for [key], or null when absent/corrupt. */
+    suspend fun getFeedSnapshot(key: String): FeedSnapshot? = io {
+        val db = database
+        if (!snapshotTable(db)) return@io null
+        try {
+            db.query(
+                tableFeedSnapshots, arrayOf("payload"), "snapshot_key = ?", arrayOf(key),
+                null, null, null, "1",
+            ).use { c ->
+                if (!c.moveToFirst() || c.isNull(0)) null
+                else FeedSnapshotLogic.decode(c.getString(0))
+            }
+        } catch (e: Exception) {
+            AppLogger.log("XFLOW: Could not read feed snapshot: $e")
+            null
+        }
+    }
+
+    /** Stores [snapshot], replacing the previous one for the same account/mode/filters. */
+    suspend fun putFeedSnapshot(snapshot: FeedSnapshot) = io {
+        if (snapshot.tweets.isEmpty()) return@io
+        val db = database
+        if (!snapshotTable(db)) return@io
+        try {
+            val key = FeedSnapshotLogic.key(snapshot.accountKey, snapshot.mode, snapshot.filters)
+            val values = ContentValues().apply {
+                put("snapshot_key", key)
+                put("account_key", snapshot.accountKey)
+                put("mode", snapshot.mode.name)
+                put("filters", FeedSnapshotLogic.filterKey(snapshot.filters))
+                put("saved_at", snapshot.savedAtMillis)
+                put("cursor_bottom", snapshot.cursorBottom)
+                put("payload", FeedSnapshotLogic.encode(snapshot))
+            }
+            db.insertWithOnConflict(tableFeedSnapshots, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            // Keep the table bounded even across many accounts/modes/filter sets.
+            db.delete(
+                tableFeedSnapshots,
+                "saved_at < ?",
+                arrayOf((snapshot.savedAtMillis - FeedSnapshotLogic.MAX_AGE_MILLIS).toString()),
+            )
+        } catch (e: Exception) {
+            AppLogger.log("XFLOW: Could not save feed snapshot: $e")
+        }
+        Unit
+    }
+
+    /** Drops every snapshot belonging to [accountKey]. */
+    suspend fun deleteFeedSnapshotsForAccount(accountKey: String) = io {
+        val db = database
+        if (snapshotTable(db)) {
+            db.delete(tableFeedSnapshots, "account_key = ?", arrayOf(accountKey))
         }
         Unit
     }

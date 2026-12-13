@@ -44,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
@@ -149,6 +150,9 @@ private fun XFlowRoot() {
     }
 
     Box(Modifier.fillMaxSize().background(AppColors.background)) {
+        // Warm the transaction-id WebView from the first frame, in parallel
+        // with settings/account/feed start-up, not after the UI is ready.
+        Box(Modifier.size(1.dp).alpha(0f)) { TransactionIdWebViewHost() }
         if (ready) MainScaffold()
     }
 }
@@ -171,13 +175,23 @@ private fun MainScaffold() {
         else -> ""
     }
 
+    // The bottom bar is its own region at the screen bottom, drawn above the
+    // feed. The feed viewport ends TAB_OVERLAP below the bar's visible edge
+    // only so the scrub strip/thumb can use the guard rows; every page body,
+    // caption and action rail stops exactly at the edge (MediaContainer),
+    // and non-feed screens stop at the edge too. No negative-placement hack:
+    // a neighbouring page can no longer paint over the bar's hairline or
+    // make the bar look cut by the post container.
+    val navBottom = with(LocalDensity.current) {
+        WindowInsets.navigationBars.getBottom(this).toDp()
+    }
+    val bottomRoom = BottomEdgeLayout.bottomRoom(navBottom.value).dp
+    val overlap = if (Fullscreen.isActive) 0.dp else BottomEdgeLayout.TAB_OVERLAP.dp
+    val feedBottomPadding = if (Fullscreen.isActive) 0.dp
+    else BottomEdgeLayout.feedViewportBottomPadding(navBottom.value).dp
+
     Box(Modifier.fillMaxSize()) {
-        // Feed pages reach a little under the top of the tab bar (see BottomEdgeLayout), so the
-        // seek bar can lie on the bar's edge. Every other screen stops at the edge.
-        val overlap = if (Fullscreen.isActive) 0.dp else BottomEdgeLayout.TAB_OVERLAP.dp
-        Column(Modifier.fillMaxSize()) {
-            // Above the tab bar in z-order: where the two overlap, the page is drawn and touched.
-            Box(Modifier.weight(1f).fillMaxWidth().zIndex(1f)) {
+        Box(Modifier.fillMaxSize().padding(bottom = feedBottomPadding)) {
                 // The three tabs stay alive (like an IndexedStack); only the current one shows.
                 // They are hidden, not removed, while an overlay covers them.
                 for (tab in MainTab.entries) {
@@ -202,8 +216,6 @@ private fun MainScaffold() {
                     }
                 }
 
-                // Hidden WebView that computes request signatures.
-                Box(Modifier.size(1.dp).alpha(0f)) { TransactionIdWebViewHost() }
 
                 // Profile and hashtag screens fade in over the tabs and out again.
                 AnimatedContent(
@@ -233,22 +245,17 @@ private fun MainScaffold() {
                         else -> Box(Modifier)
                     }
                 }
-            }
-            if (!Fullscreen.isActive) {
-                BottomBar(
-                    // Its top rows lie under the screen above it.
-                    modifier = Modifier.layout { measurable, constraints ->
-                        val placeable = measurable.measure(constraints)
-                        val under = BottomEdgeLayout.TAB_OVERLAP.dp.roundToPx().coerceAtMost(placeable.height)
-                        layout(placeable.width, placeable.height - under) { placeable.place(0, -under) }
-                    },
-                    current = nav.currentTab,
-                    onSelected = { tab ->
-                        NavigationStore.setTab(tab)
-                        if (tab == MainTab.subscriptions) SubscriptionListStore.invalidate()
-                    },
-                )
-            }
+        }
+        if (!Fullscreen.isActive) {
+            BottomBar(
+                modifier = Modifier.align(Alignment.BottomCenter).zIndex(2f),
+                current = nav.currentTab,
+                bottomRoom = bottomRoom,
+                onSelected = { tab ->
+                    NavigationStore.setTab(tab)
+                    if (tab == MainTab.subscriptions) SubscriptionListStore.invalidate()
+                },
+            )
         }
 
         // Pushed full screens (Settings, Bookmarks, Login, ...) above everything.
@@ -296,28 +303,41 @@ private val bottomItems = listOf(
 
 /** A slim, flat tab bar: icon over a small label, no pill indicator. */
 @Composable
-private fun BottomBar(current: MainTab, onSelected: (MainTab) -> Unit, modifier: Modifier = Modifier) {
+private fun BottomBar(
+    current: MainTab,
+    onSelected: (MainTab) -> Unit,
+    bottomRoom: Dp,
+    modifier: Modifier = Modifier,
+) {
     val outline = AppColors.outline
-    // Some Samsung builds report a gesture inset smaller than the pill they
-    // draw, which struck through the tab labels. Floor the bottom room.
-    val navBottom = with(LocalDensity.current) {
-        WindowInsets.navigationBars.getBottom(this).toDp()
-    }
-    val bottomRoom = maxOf(navBottom, 12.dp)
+    val background = AppColors.background
+    // Total height is TAB_BAR_HEIGHT + bottomRoom. The top TAB_GUARD rows are
+    // transparent and touch-transparent: the scrub thumb overhang shows
+    // through and scrub touches reach the feed strip underneath, while no
+    // tab can be tapped there. Below the guard the bar is opaque black, and
+    // the hairline is drawn above the feed, so the edge is always visible.
     Box(
         modifier
             .fillMaxWidth()
-            .background(AppColors.background)
-            .drawBehind { drawLine(outline, Offset.Zero, Offset(size.width, 0f), strokeWidth = 0.5.dp.toPx()) }
-            .padding(bottom = bottomRoom),
+            .height(BottomEdgeLayout.TAB_BAR_HEIGHT.dp + bottomRoom)
+            .drawBehind {
+                val guard = BottomEdgeLayout.TAB_GUARD.dp.toPx()
+                drawRect(background, topLeft = Offset(0f, guard), size = Size(size.width, size.height - guard))
+                drawLine(outline, Offset.Zero, Offset(size.width, 0f), strokeWidth = 0.5.dp.toPx())
+            },
     ) {
-        Row(Modifier.fillMaxWidth().height(BottomEdgeLayout.TAB_BAR_HEIGHT.dp)) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = BottomEdgeLayout.TAB_GUARD.dp)
+                .height(BottomEdgeLayout.TAB_ACTIVE_HEIGHT.dp),
+        ) {
             for (item in bottomItems) {
                 val selected = item.tab == current
                 val color = if (selected) AppColors.textPrimary else AppColors.textTertiary
                 PressableScale(
                     onTap = { onSelected(item.tab) },
-                    modifier = Modifier.weight(1f).height(BottomEdgeLayout.TAB_BAR_HEIGHT.dp),
+                    modifier = Modifier.weight(1f).height(BottomEdgeLayout.TAB_ACTIVE_HEIGHT.dp),
                     pressedScale = 0.92f,
                     tooltip = item.label,
                 ) {
@@ -326,10 +346,7 @@ private fun BottomBar(current: MainTab, onSelected: (MainTab) -> Unit, modifier:
                             .fillMaxSize()
                             // Content starts below the seek guard rows and keeps
                             // clear room under the label, whatever the inset says.
-                            .padding(
-                                top = BottomEdgeLayout.TAB_GUARD.dp,
-                                bottom = BottomEdgeLayout.TAB_LABEL_SAFE_BOTTOM.dp,
-                            ),
+                            .padding(bottom = BottomEdgeLayout.TAB_LABEL_SAFE_BOTTOM.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
                     ) {
@@ -355,9 +372,5 @@ private fun BottomBar(current: MainTab, onSelected: (MainTab) -> Unit, modifier:
                 }
             }
         }
-        // The feed's seek bar and image bar lie on this bar's top edge, and a feed page covers
-        // these rows, so a touch that lands a little low seeks. Where no page covers them they
-        // do nothing, so the tabs react the same on every screen.
-        Box(Modifier.fillMaxWidth().height(BottomEdgeLayout.TAB_GUARD.dp).blockTouches())
     }
 }

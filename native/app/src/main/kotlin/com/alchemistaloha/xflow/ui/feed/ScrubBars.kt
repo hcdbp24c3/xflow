@@ -69,24 +69,6 @@ import kotlin.math.roundToInt
 internal val tabBarOverlap: Dp
     get() = if (Fullscreen.isActive) 0.dp else BottomEdgeLayout.TAB_OVERLAP.dp
 
-/**
- * The rows of a feed screen that lie under the top of the tab bar, painted like the tab bar
- * (its colour and its hairline), so the bar looks whole. Goes behind the pager: every page
- * leaves these rows clear except for its seek / image bar, whose thumb rides on the edge.
- */
-@Composable
-internal fun TabBarEdge(modifier: Modifier = Modifier) {
-    if (Fullscreen.isActive) return
-    val outline = AppColors.outline
-    Box(
-        modifier
-            .fillMaxWidth()
-            .height(BottomEdgeLayout.TAB_OVERLAP.dp)
-            .background(AppColors.background)
-            .drawBehind { drawLine(outline, Offset.Zero, Offset(size.width, 0f), strokeWidth = 0.5.dp.toPx()) },
-    )
-}
-
 private enum class ScrubEnd { TAP, SCRUB, ABANDONED }
 
 /** True while a seek / image scrub is being dragged; the overlay fades a little. */
