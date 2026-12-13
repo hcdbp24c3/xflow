@@ -389,7 +389,7 @@ private fun MediaFeed(pager: MediaPagerController) {
  */
 @Composable
 private fun FeedSkeleton() {
-    val placeholder = AppColors.surfaceElevated.copy(alpha = 0.55f)
+    val placeholder = AppColors.surfaceHighest.copy(alpha = 0.55f)
     Box(Modifier.fillMaxSize().background(AppColors.background)) {
         TopProgressLine(Modifier.align(Alignment.TopCenter).statusBarsPadding())
         CircularProgressIndicator(

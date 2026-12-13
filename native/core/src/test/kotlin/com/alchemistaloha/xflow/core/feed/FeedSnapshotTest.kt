@@ -108,8 +108,8 @@ class FeedSnapshotTest {
     fun `fresh merge protects the watched head and dedupes`() {
         val current = listOf(tweet("1"), tweet("2"), tweet("3"))
         val fresh = listOf(tweet("9"), tweet("2"), tweet("8"))
-        val merged = FeedSnapshotLogic.mergeFresh(current, fresh, protectedIndex = 0)
-        // Protected head is the watched post and the next one; fresh order follows.
+        val merged = FeedSnapshotLogic.mergeFresh(current, fresh, protectedIndex = 2)
+        // Protected head (watched post + next) stays; fresh order follows, deduped.
         assertEquals(listOf("1", "2", "9", "8"), merged.map { it.id })
     }
 
