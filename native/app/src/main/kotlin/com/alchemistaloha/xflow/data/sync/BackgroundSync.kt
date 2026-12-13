@@ -3,6 +3,8 @@ package com.alchemistaloha.xflow.data.sync
 import com.alchemistaloha.xflow.AppGraph
 import com.alchemistaloha.xflow.core.model.SettingsState
 import com.alchemistaloha.xflow.core.util.AppLogger
+import com.alchemistaloha.xflow.core.account.AccountLogic
+import com.alchemistaloha.xflow.data.client.TwitterAccount
 import com.alchemistaloha.xflow.data.client.TwitterClient
 import com.alchemistaloha.xflow.data.db.Repository
 import kotlinx.coroutines.CancellationException
@@ -73,7 +75,9 @@ object BackgroundSync {
         isSyncing = true
 
         try {
-            val subs = Repository.getSubscriptions()
+            val account = TwitterAccount.currentAccount
+            val subs = if (account == null) emptyList()
+                else Repository.getSubscriptionsForAccount(AccountLogic.ownerKey(account))
             if (subs.isEmpty()) {
                 AppLogger.log("SYNC skipped: no subscriptions")
                 return

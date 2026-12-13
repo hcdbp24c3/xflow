@@ -96,3 +96,42 @@ Search, when `SearchTimeline` answers 404 with every id:
   switch is in the "More" sheet and in Settings; the choice is remembered.
 - The language and playlist of a post are kept in a table of their own (`tweet_extras`), so
   the tables shared with the Flutter app keep their layout.
+
+## Feed modes and CI builds
+
+The main feed's Content Strategy (Settings → Playback & Feed, or the quick
+switcher under the feed's top bar) has two families:
+
+- **For You / Following / Video** are X's own timelines for the signed-in
+  account, shown in X's order exactly as returned — including recommended
+  posts from accounts that are not followed. They never mix in the local
+  subscription cache and are never re-ranked locally; only the chosen media
+  filters apply. Their posts are not written to the subscription cache.
+- **Subs Latest / Popular / Trending** are built locally from subscriptions,
+  using the cache and the discovery pipeline, as before.
+
+CI (`build-native.yml`) publishes the two APKs (arm64-v8a and armeabi-v7a) to
+one rolling GitHub prerelease tagged `native-latest`, updated in place on
+every master build; pull requests only test and build. There is no APK
+workflow artifact any more.
+
+## Accounts and subscriptions
+
+Multiple X accounts can be signed in (Settings → Accounts, or the avatar on
+the feed). One is active; switching resets the feed and syncs that account's
+following list. Subscriptions are per account: the shared Flutter
+`subscriptions` rows stay, ownership is a separate `account_subscriptions`
+table, and pre-ownership lists are assigned to the first account. The
+following list is taken from X automatically after login, after a switch,
+and at start-up when missing or stale; a failed or partial fetch keeps the
+stored list. Importing another username's following list is optional and
+adds to the active account's list.
+
+Android has one WebView cookie jar per app, so accounts cannot each keep a
+live WebView session: adding an account clears the jar before sign-in, and
+switching rewrites it from the active account's saved cookies (in-app
+browser and transaction-id page). A page already open keeps its session
+until it reloads. API requests always use the active account's stored
+headers. Bookmarks and the media cache are still shared between accounts;
+Subs feeds filter cached posts to the active account's following, and
+X-native timelines do not use the cache at all.

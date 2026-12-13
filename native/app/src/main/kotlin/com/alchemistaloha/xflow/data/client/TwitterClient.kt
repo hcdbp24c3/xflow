@@ -1,5 +1,6 @@
 package com.alchemistaloha.xflow.data.client
 
+import com.alchemistaloha.xflow.core.account.AccountLogic
 import com.alchemistaloha.xflow.core.client.AccountTimelineFallback
 import com.alchemistaloha.xflow.core.client.FetchDiagnostics
 import com.alchemistaloha.xflow.core.client.FetchIssue
@@ -420,11 +421,30 @@ class TwitterClient {
         )
     }
 
+    /** A following list plus whether paging finished; partial lists must not replace a stored one. */
+    data class FollowingResult(
+        val subscriptions: List<Subscription>,
+        val complete: Boolean,
+        val error: String? = null,
+    )
+
     suspend fun fetchFollowing(
         userId: String,
         maxCount: Int = 2000,
         cooldownMinutes: Int = 15,
-    ): List<Subscription> {
+    ): List<Subscription> = fetchFollowingResult(userId, maxCount, cooldownMinutes).subscriptions
+
+    /**
+     * Every account [userId] follows, following X's cursor to the end.
+     * [FollowingResult.complete] is false on a rate limit, an error page, an
+     * unreadable page, or when [maxCount] truncates the list.
+     */
+    suspend fun fetchFollowingResult(
+        userId: String,
+        maxCount: Int = 10_000,
+        cooldownMinutes: Int = 15,
+        useCache: Boolean = true,
+    ): FollowingResult {
         val allSubs = mutableListOf<Subscription>()
         var currentCursor: String? = null
 
@@ -442,21 +462,29 @@ class TwitterClient {
                     ),
                 )
 
-                val response = fetchInTurn(uri, cacheDurationMillis = 60 * 60 * 1000L)
+                val response = fetchInTurn(
+                    uri,
+                    cacheDurationMillis = if (useCache) 60 * 60 * 1000L else null,
+                )
 
                 if (response.statusCode == 429) {
                     handleRateLimit(cooldownMinutes)
-                    break
+                    return FollowingResult(allSubs, complete = false, error = "Rate limited by X")
                 }
                 if (response.statusCode != 200) {
                     AppLogger.log(
                         "fetchFollowing Error: ${response.statusCode} ${FetchDiagnostics.shorten(response.body) ?: ""}",
                     )
-                    break
+                    return FollowingResult(
+                        allSubs, complete = false, error = "X answered ${response.statusCode}",
+                    )
                 }
 
                 val data = decode(response.body)
-                val page = TwitterParser.parseFollowingPage(data, allSubs) ?: break
+                val page = TwitterParser.parseFollowingPage(data, allSubs)
+                    ?: return FollowingResult(
+                        allSubs, complete = false, error = "X returned an unreadable following page",
+                    )
                 val newFound = page.newFound
                 val nextCursor = page.nextCursor
 
@@ -464,19 +492,25 @@ class TwitterClient {
                     AppLogger.log(
                         "Timeline result [fetchFollowing]: stopping newFound=$newFound nextCursor=${nextCursor ?: "null"} currentCursor=${currentCursor ?: "null"} total=${allSubs.size}",
                     )
-                    break
+                    return FollowingResult(AccountLogic.dedupeSubscriptions(allSubs), complete = true)
                 }
                 AppLogger.log(
                     "Timeline result [fetchFollowing]: batchAdded=$newFound nextCursor=$nextCursor total=${allSubs.size}",
                 )
                 currentCursor = nextCursor
             }
-            return allSubs
+            return FollowingResult(
+                AccountLogic.dedupeSubscriptions(allSubs),
+                complete = false,
+                error = "Following list is longer than $maxCount accounts",
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            AppLogger.log("Error fetching following: $e")
-            return allSubs
+            AppLogger.log("Error fetching following: ${e::class.simpleName}")
+            return FollowingResult(
+                allSubs, complete = false, error = "Could not reach X (${e::class.simpleName})",
+            )
         }
     }
 
@@ -688,7 +722,10 @@ class TwitterClient {
         timeoutSeconds: Int,
     ): TweetResponse {
         val operation = "UserTweets(accounts)"
-        val known = Repository.getSubscriptions().associate { it.screenName.removePrefix("@").lowercase() to it.id }
+        val active = TwitterAccount.currentAccount
+        val known = (if (active == null) emptyList()
+            else Repository.getSubscriptionsForAccount(AccountLogic.ownerKey(active)))
+            .associate { AccountLogic.normalizeHandle(it.screenName) to it.id }
         val wantedFaves = minFaves ?: plan.minFaves
         val timelines = ArrayList<List<Tweet>>()
         var offset = AccountTimelineFallback.offset(cursor)
@@ -784,15 +821,24 @@ class TwitterClient {
         maxQueryLength: Int = 480,
         timeoutSeconds: Int = 15,
     ): TweetResponse {
-        var subs = Repository.getSubscriptions()
+        val currentAccount = TwitterAccount.currentAccount
+        var subs = if (currentAccount == null) {
+            emptyList()
+        } else {
+            Repository.getSubscriptionsForAccount(AccountLogic.ownerKey(currentAccount))
+        }
 
-        if (subs.isEmpty()) {
-            val currentAccount = TwitterAccount.currentAccount
-            if (currentAccount != null && currentAccount.restId.isNotEmpty()) {
-                subs = fetchFollowing(currentAccount.restId, cooldownMinutes = cooldownMinutes)
-                if (subs.isNotEmpty()) {
-                    Repository.insertSubscriptions(subs)
-                }
+        if (subs.isEmpty() && currentAccount != null && currentAccount.restId.isNotEmpty()) {
+            // No list stored for this account yet: take it from X directly.
+            val result = fetchFollowingResult(
+                currentAccount.restId,
+                cooldownMinutes = cooldownMinutes,
+            )
+            if (result.complete) {
+                subs = result.subscriptions
+                Repository.replaceSubscriptionsForAccount(
+                    AccountLogic.ownerKey(currentAccount), subs,
+                )
             }
         }
 
@@ -1173,7 +1219,9 @@ class TwitterClient {
                 return failed(FetchDiagnostics.forStatus(operation, response.statusCode, response.body))
             }
             val result = decode(response.body)
-            var tweetResponse = TwitterParser.parseAgnosticTimeline(result.asMap())
+            // Home timelines can carry recommendations in later instructions /
+            // modules; read them all, in X's order.
+            var tweetResponse = TwitterParser.parseAgnosticTimeline(result.asMap(), allInstructions = true)
 
             if (filters != null && filters.isNotEmpty()) {
                 tweetResponse = tweetResponse.copy(tweets = TwitterParser.applyFilters(tweetResponse.tweets, filters))

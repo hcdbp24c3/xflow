@@ -1,6 +1,18 @@
 package com.alchemistaloha.xflow.ui.feed
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,13 +32,20 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -34,10 +53,14 @@ import androidx.compose.ui.unit.sp
 import com.alchemistaloha.xflow.AppGraph
 import com.alchemistaloha.xflow.core.client.FetchDiagnostics
 import com.alchemistaloha.xflow.core.model.Async
+import com.alchemistaloha.xflow.core.discovery.FeedModePolicy
 import com.alchemistaloha.xflow.core.model.FeedSort
+import com.alchemistaloha.xflow.core.settings.SettingsFormat
 import com.alchemistaloha.xflow.data.subscriptions.SubscriptionListStore
 import com.alchemistaloha.xflow.ui.settings.LogViewerScreen
-import com.alchemistaloha.xflow.ui.subscriptions.SubscriptionImportScreen
+import com.alchemistaloha.xflow.data.subscriptions.FollowingSync
+import com.alchemistaloha.xflow.ui.settings.AccountAvatar
+import com.alchemistaloha.xflow.ui.settings.AccountsScreen
 import com.alchemistaloha.xflow.core.model.Tweet
 import com.alchemistaloha.xflow.data.client.AccountStore
 import com.alchemistaloha.xflow.data.db.Repository
@@ -69,7 +92,10 @@ private fun goToLogin() {
 @Composable
 fun TiktokFeedScreen() {
     val account by AccountStore.state.collectAsState()
-    val pager = rememberMediaPagerController()
+    val settings by SettingsStore.state.collectAsState()
+    // A new mode starts at its first item: the pager (and its current index)
+    // is recreated instead of carrying the old mode's position over.
+    val pager = remember(settings.fetchStrategy) { MediaPagerController(0) }
 
     Box(Modifier.fillMaxSize().background(AppColors.background)) {
         // This screen reaches a little under the tab bar; these rows are painted like the bar.
@@ -81,6 +107,15 @@ fun TiktokFeedScreen() {
                 modifier = Modifier.align(Alignment.TopCenter),
                 leading = { AppLogoWordmark(Modifier.padding(start = 8.dp)) },
                 actions = {
+                    account?.let { active ->
+                        PressableScale(
+                            onTap = { Navigator.push { AccountsScreen() } },
+                            modifier = Modifier.padding(end = 4.dp),
+                            tooltip = "Account @${active.screenName}. Switch account",
+                        ) {
+                            AccountAvatar(active)
+                        }
+                    }
                     if (account == null) {
                         PressableScale(onTap = { goToLogin() }, modifier = Modifier.padding(end = 4.dp)) {
                             Box(
@@ -115,6 +150,100 @@ fun TiktokFeedScreen() {
                     )
                 },
             )
+            ContentStrategySwitcher(
+                selected = settings.fetchStrategy,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(start = 12.dp, top = 54.dp, end = 12.dp),
+                onSelected = { mode ->
+                    FeedStore.reportViewIndex(0)
+                    if (mode == settings.fetchStrategy) {
+                        pager.jumpToPage(0)
+                        AppGraph.scope.launch { FeedStore.refresh() }
+                    } else {
+                        // Same setting as Settings -> Content Strategy; the
+                        // store rebuilds, resets its cursor/list and fetches
+                        // the new mode. X-native modes start empty.
+                        SettingsStore.updateDiscoveryParam(fetchStrategy = mode)
+                    }
+                },
+            )
+        }
+    }
+}
+
+/**
+ * Quick Content Strategy switcher floating under the top bar: one glass pill
+ * row, horizontally scrollable, selected mode filled. It only occupies its
+ * own 48dp strip, so caption, action rail, seek bar and vertical swipes
+ * elsewhere are untouched; it is hidden in fullscreen with the top bar.
+ */
+@Composable
+private fun ContentStrategySwitcher(
+    selected: FeedSort,
+    modifier: Modifier = Modifier,
+    onSelected: (FeedSort) -> Unit,
+) {
+    val modes = FeedModePolicy.quickSwitchOrder
+    val listState = rememberLazyListState()
+    LaunchedEffect(selected) {
+        val index = modes.indexOf(selected)
+        if (index >= 0 && listState.layoutInfo.visibleItemsInfo.none { it.index == index }) {
+            listState.animateScrollToItem(index)
+        }
+    }
+    LazyRow(
+        state = listState,
+        modifier = modifier
+            .widthIn(max = 560.dp)
+            .fillMaxWidth()
+            .height(48.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color.Black.copy(alpha = 0.48f), RoundedCornerShape(999.dp))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(999.dp)),
+        contentPadding = PaddingValues(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        itemsIndexed(modes, key = { _, mode -> mode.name }) { _, mode ->
+            val isSelected = mode == selected
+            val bg by animateColorAsState(
+                targetValue = if (isSelected) Color.White else Color.Transparent,
+                animationSpec = tween(160),
+                label = "modeChipBg",
+            )
+            val fg by animateColorAsState(
+                targetValue = if (isSelected) Color.Black else Color.White.copy(alpha = 0.82f),
+                animationSpec = tween(160),
+                label = "modeChipFg",
+            )
+            val label = FeedModePolicy.quickSwitchLabel(mode)
+            Box(
+                Modifier
+                    .height(40.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(bg, RoundedCornerShape(999.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        role = Role.Tab,
+                    ) { onSelected(mode) }
+                    .semantics {
+                        contentDescription = "Content strategy: ${SettingsFormat.feedSortLabel(mode)}"
+                        this.selected = isSelected
+                    }
+                    .padding(horizontal = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label,
+                    color = fg,
+                    fontSize = 13.sp,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -187,7 +316,7 @@ private fun EmptyFeed(isRefreshing: Boolean) {
             message = "Fetching latest media...",
             detail = when {
                 account == null -> "Not logged in to X."
-                !usesSubscriptions -> "Asking X for the ${settings.fetchStrategy.name} timeline."
+                !usesSubscriptions -> "Asking X for the ${SettingsFormat.feedSortLabel(settings.fetchStrategy)} timeline."
                 subscriptionCount == null -> null
                 subscriptionCount == 0 -> "No subscriptions yet: looking up the accounts you follow."
                 else -> "Searching posts from $subscriptionCount subscriptions."
@@ -214,8 +343,10 @@ private fun EmptyFeed(isRefreshing: Boolean) {
             } else {
                 FilledTonalButton(onClick = { AppGraph.scope.launch { FeedStore.refresh() } }) { Text("Retry") }
             }
-            if (account != null && usesSubscriptions && subscriptionCount == 0) {
-                TextButton(onClick = { Navigator.push { SubscriptionImportScreen() } }) { Text("Import subscriptions") }
+            if (account != null && usesSubscriptions) {
+                TextButton(onClick = { FollowingSync.syncNow(refreshFeed = true) }) {
+                    Text("Sync from account")
+                }
             }
             TextButton(onClick = { Navigator.push { LogViewerScreen() } }) { Text("View logs") }
         },
