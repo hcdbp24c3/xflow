@@ -19,7 +19,7 @@ import kotlin.math.roundToLong
  */
 object BottomEdgeLayout {
     /** Height of the tab bar's row of tabs. */
-    const val TAB_BAR_HEIGHT = 54f
+    const val TAB_BAR_HEIGHT = 62f
 
     /** How far a feed page reaches under the top of the tab bar. These rows never switch tabs. */
     const val TAB_OVERLAP = 12f
@@ -29,6 +29,14 @@ object BottomEdgeLayout {
 
     /** What is left of a tab to press, below the rows that belong to the page. */
     const val TAB_ACTIVE_HEIGHT = TAB_BAR_HEIGHT - TAB_OVERLAP
+
+    /**
+     * Bottom room kept under the tab labels even when the system reports a tiny
+     * gesture-bar inset (some Samsung builds do), so the gesture pill never
+     * strikes through "Subscriptions". The real navigation inset is added on
+     * top of the bar by the shell; this is the floor inside the bar itself.
+     */
+    const val TAB_LABEL_SAFE_BOTTOM = 8f
 
     /** Touch strip above the edge. The tap layer and the caption stop here. */
     const val TOUCH_ABOVE_EDGE = 32f
@@ -114,6 +122,21 @@ object ScrubMath {
     fun seekTargetMs(fraction: Float, durationMs: Long): Long {
         if (durationMs <= 0L || fraction.isNaN()) return 0L
         return (fraction.coerceIn(0f, 1f).toDouble() * durationMs).roundToLong().coerceIn(0L, durationMs)
+    }
+
+    /** Buffered fraction, never behind the played fraction. */
+    fun bufferedFraction(bufferedMs: Long, positionMs: Long, durationMs: Long): Float =
+        maxOf(playedFraction(bufferedMs, durationMs), playedFraction(positionMs, durationMs))
+
+    /**
+     * How bright image segment [index] is at fractional pager position [page]:
+     * fully bright on its own page, fading as the slide moves away, so the bar
+     * moves with the picture instead of snapping at the halfway point.
+     */
+    fun segmentAlpha(index: Int, page: Float): Float {
+        if (page.isNaN()) return if (index == 0) 1f else 0.38f
+        val distance = abs(page - index).coerceIn(0f, 1f)
+        return 1f - 0.62f * distance
     }
 
     /** Played fraction, 0 while the duration is unknown. */

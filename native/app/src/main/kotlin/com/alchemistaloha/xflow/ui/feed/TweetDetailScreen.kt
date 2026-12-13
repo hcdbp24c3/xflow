@@ -1,5 +1,8 @@
 package com.alchemistaloha.xflow.ui.feed
 
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.em
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -362,7 +365,11 @@ private fun ReplyTile(tweet: Tweet, onClose: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.height(4.dp))
-                Text(shownText(tweet), color = AppColors.textSecondary, fontSize = 15.sp)
+                LinkedTweetText(
+                    shownText(tweet),
+                    style = TextStyle(color = AppColors.textSecondary, fontSize = 15.sp, lineHeight = 1.4.em),
+                    onNavigate = onClose,
+                )
                 TranslateLine(tweet, onMedia = false)
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {

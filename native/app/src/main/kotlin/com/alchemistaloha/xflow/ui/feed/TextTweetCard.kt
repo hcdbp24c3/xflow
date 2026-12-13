@@ -31,7 +31,7 @@ fun TextTweetCard(tweet: Tweet, modifier: Modifier = Modifier) {
             .padding(start = 32.dp, top = 96.dp, end = 72.dp, bottom = 200.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
+        LinkedTweetText(
             text,
             modifier = Modifier.verticalScroll(rememberScrollState()),
             textAlign = TextAlign.Center,

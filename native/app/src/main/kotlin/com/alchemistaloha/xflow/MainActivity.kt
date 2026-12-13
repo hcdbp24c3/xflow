@@ -23,7 +23,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.People
@@ -50,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.zIndex
@@ -296,12 +298,18 @@ private val bottomItems = listOf(
 @Composable
 private fun BottomBar(current: MainTab, onSelected: (MainTab) -> Unit, modifier: Modifier = Modifier) {
     val outline = AppColors.outline
+    // Some Samsung builds report a gesture inset smaller than the pill they
+    // draw, which struck through the tab labels. Floor the bottom room.
+    val navBottom = with(LocalDensity.current) {
+        WindowInsets.navigationBars.getBottom(this).toDp()
+    }
+    val bottomRoom = maxOf(navBottom, 12.dp)
     Box(
         modifier
             .fillMaxWidth()
             .background(AppColors.background)
             .drawBehind { drawLine(outline, Offset.Zero, Offset(size.width, 0f), strokeWidth = 0.5.dp.toPx()) }
-            .navigationBarsPadding(),
+            .padding(bottom = bottomRoom),
     ) {
         Row(Modifier.fillMaxWidth().height(BottomEdgeLayout.TAB_BAR_HEIGHT.dp)) {
             for (item in bottomItems) {
@@ -314,7 +322,14 @@ private fun BottomBar(current: MainTab, onSelected: (MainTab) -> Unit, modifier:
                     tooltip = item.label,
                 ) {
                     Column(
-                        Modifier.fillMaxSize(),
+                        Modifier
+                            .fillMaxSize()
+                            // Content starts below the seek guard rows and keeps
+                            // clear room under the label, whatever the inset says.
+                            .padding(
+                                top = BottomEdgeLayout.TAB_GUARD.dp,
+                                bottom = BottomEdgeLayout.TAB_LABEL_SAFE_BOTTOM.dp,
+                            ),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
                     ) {

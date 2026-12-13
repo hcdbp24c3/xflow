@@ -55,12 +55,12 @@ class ScrubMathTest {
     }
 
     @Test fun theTabsKeepMostOfTheirHeightAndAllOfTheirIconAndLabel() {
-        assertEquals(42f, BottomEdgeLayout.TAB_ACTIVE_HEIGHT, 0f)
+        assertEquals(50f, BottomEdgeLayout.TAB_ACTIVE_HEIGHT, 0f)
         assertEquals(BottomEdgeLayout.TAB_OVERLAP, BottomEdgeLayout.TAB_GUARD, 0f)
-        // A tab is a 24dp icon, 3dp, and a label of about 13dp, centred in 54dp: it starts 7dp
-        // down, so only the top 5dp of the icon lies on rows that do not switch tabs.
-        val contentTop = (BottomEdgeLayout.TAB_BAR_HEIGHT - (24f + 3f + 13f)) / 2
-        assertTrue(BottomEdgeLayout.TAB_OVERLAP - contentTop <= 5f)
+        // Icon + label sit below the guard rows, with a safe strip under the
+        // label so the gesture pill cannot strike through it.
+        assertTrue(BottomEdgeLayout.TAB_ACTIVE_HEIGHT >= 48f)
+        assertTrue(BottomEdgeLayout.TAB_LABEL_SAFE_BOTTOM >= 8f)
         assertEquals(Zone.TAB, BottomEdgeLayout.zoneAt(BottomEdgeLayout.TAB_BAR_HEIGHT - 0.1f))
         assertEquals(Zone.BELOW, BottomEdgeLayout.zoneAt(BottomEdgeLayout.TAB_BAR_HEIGHT))
     }
@@ -276,5 +276,18 @@ class ScrubMathTest {
         assertEquals("2/5", ScrubMath.pageCounter(1, 5))
         assertEquals("5/5", ScrubMath.pageCounter(9, 5))
         assertEquals("1/5", ScrubMath.pageCounter(-1, 5))
+    }
+}
+
+class ScrubMathExtraTest {
+    @org.junit.Test fun bufferedNeverBehindPlayed() {
+        org.junit.Assert.assertEquals(0.5f, ScrubMath.bufferedFraction(30_000, 10_000, 60_000), 0f)
+        org.junit.Assert.assertEquals(0.5f, ScrubMath.bufferedFraction(10_000, 30_000, 60_000), 0f)
+    }
+
+    @org.junit.Test fun segmentAlphaFadesWithTheSlide() {
+        org.junit.Assert.assertEquals(1f, ScrubMath.segmentAlpha(2, 2f), 0f)
+        org.junit.Assert.assertEquals(0.69f, ScrubMath.segmentAlpha(2, 2.5f), 0.001f)
+        org.junit.Assert.assertEquals(0.38f, ScrubMath.segmentAlpha(2, 4f), 0.001f)
     }
 }

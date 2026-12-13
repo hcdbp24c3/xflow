@@ -161,6 +161,53 @@ object TranslateLogic {
         return if (name.isEmpty() || name.equals(code, ignoreCase = true)) code else name.replaceFirstChar { it.titlecase(inLocale) }
     }
 
+    private val urlPattern = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
+
+    /** URLs in [text], in order, without sentence punctuation glued to the end. */
+    fun urlsIn(text: String): List<String> = urlPattern.findAll(text).map { match ->
+        var url = match.value
+        while (url.isNotEmpty()) {
+            val last = url.last()
+            val drop = when {
+                last in ".,!?;:。，！？；：" -> true
+                last == ')' -> url.count { it == '(' } < url.count { it == ')' }
+                last == ']' -> url.count { it == '[' } < url.count { it == ']' }
+                last == '}' -> url.count { it == '{' } < url.count { it == '}' }
+                else -> false
+            }
+            if (!drop) break
+            url = url.dropLast(1)
+        }
+        url
+    }.filter { it.length > "https://".length }.toList()
+
+    private fun normalizeUrl(url: String): String =
+        url.trim().trimEnd('/').lowercase(Locale.ROOT)
+
+    /**
+     * A translation with every link of the original still in it. X's translator often
+     * drops a t.co link (or swaps it for the expanded address); a swapped link counts
+     * as kept, a dropped one is appended on its own line so it stays tappable.
+     */
+    fun preserveLinks(original: String, translated: String): String {
+        val originalUrls = urlsIn(original)
+        if (originalUrls.isEmpty()) return translated
+        val translatedUrls = urlsIn(translated)
+        if (translatedUrls.size >= originalUrls.size) return translated
+        val present = translatedUrls.mapTo(HashSet()) { normalizeUrl(it) }
+        val missing = originalUrls.filter { normalizeUrl(it) !in present }
+        val deficit = originalUrls.size - translatedUrls.size
+        val append = when {
+            missing.size <= deficit -> missing
+            // Some links came back expanded: the last ones are the ones with no
+            // counterpart left, so only the shortfall is appended, not duplicates.
+            else -> missing.takeLast(deficit)
+        }
+        if (append.isEmpty()) return translated
+        val base = translated.trimEnd()
+        return if (base.isEmpty()) append.joinToString("\n") else base + "\n" + append.joinToString("\n")
+    }
+
     /** The line under a translated post. */
     fun translatedFromLabel(sourceLang: String?): String =
         languageName(sourceLang)?.let { "Translated from $it" } ?: "Translated"

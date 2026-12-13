@@ -344,8 +344,8 @@ fun HashtagFeedItem(
         isVisible = isVisible,
         autoFullscreen = autoFullscreen,
         onPlaybackError = onPlaybackError,
-        overlay = { onFullscreen, isFullscreen ->
-            TweetTextOverlay(tweet = tweet, onFullscreen = onFullscreen, isFullscreen = isFullscreen)
+        overlay = { onFullscreen, isFullscreen, mediaIndex ->
+            TweetTextOverlay(tweet = tweet, onFullscreen = onFullscreen, isFullscreen = isFullscreen, mediaIndex = mediaIndex)
         },
     )
 }

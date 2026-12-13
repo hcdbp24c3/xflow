@@ -29,6 +29,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -85,6 +88,12 @@ internal fun TabBarEdge(modifier: Modifier = Modifier) {
 }
 
 private enum class ScrubEnd { TAP, SCRUB, ABANDONED }
+
+/** True while a seek / image scrub is being dragged; the overlay fades a little. */
+internal object ScrubbingState {
+    var active by mutableStateOf(false)
+        internal set
+}
 
 private fun mix(a: Float, b: Float, t: Float) = a + (b - a) * t
 
@@ -147,7 +156,9 @@ internal fun TiktokSeekBar(
     modifier: Modifier = Modifier,
 ) {
     val position = remember(player) { mutableLongStateOf(0L) }
+    val buffered = remember(player) { mutableLongStateOf(0L) }
     val duration = remember(player) { mutableLongStateOf(0L) }
+    val haptics = LocalHapticFeedback.current
     var pressed by remember { mutableStateOf(false) }
     var isSeeking by remember { mutableStateOf(false) }
     val seekFraction = remember { mutableFloatStateOf(0f) }
@@ -158,6 +169,7 @@ internal fun TiktokSeekBar(
     LaunchedEffect(player, active) {
         while (true) {
             position.longValue = player.currentPosition
+            buffered.longValue = player.bufferedPosition
             duration.longValue = player.duration.let { if (it == C.TIME_UNSET) 0L else it }
             if (!active) break
             delay(50)
@@ -180,7 +192,10 @@ internal fun TiktokSeekBar(
                     try {
                         val (end, last) = awaitScrub(down, touchSlop) { at ->
                             seekFraction.floatValue = ScrubMath.seekFraction(at.x, width)
-                            isSeeking = true
+                            if (!isSeeking) {
+                                isSeeking = true
+                                ScrubbingState.active = true
+                            }
                         }
                         val target = when (end) {
                             ScrubEnd.SCRUB -> ScrubMath.seekTargetMs(seekFraction.floatValue, total)
@@ -196,10 +211,12 @@ internal fun TiktokSeekBar(
                         if (target != null) {
                             player.seekTo(target)
                             position.longValue = target
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         }
                     } finally {
                         pressed = false
                         isSeeking = false
+                        ScrubbingState.active = false
                     }
                 }
             }
@@ -215,6 +232,13 @@ internal fun TiktokSeekBar(
                 val thumbX = ScrubMath.thumbCenterX(fraction, size.width, radius)
                 val top = centerY - trackHeight / 2
                 drawRect(Color.White.copy(alpha = 0.28f), Offset(0f, top), Size(size.width, trackHeight))
+                val bufferedFraction = ScrubMath.bufferedFraction(buffered.longValue, position.longValue, total)
+                if (bufferedFraction > fraction) {
+                    drawRect(
+                        Color.White.copy(alpha = 0.5f), Offset(0f, top),
+                        Size(size.width * bufferedFraction, trackHeight),
+                    )
+                }
                 drawRect(Color.White, Offset(0f, top), Size(thumbX, trackHeight))
                 // A faint ring keeps the thumb visible on a white picture.
                 drawCircle(Color.Black.copy(alpha = 0.22f), radius + 1.dp.toPx(), Offset(thumbX, centerY))
@@ -237,6 +261,13 @@ private val SeekLabelWidth = 112.dp
 /** "00:12 / 01:30" above the thumb while seeking; kept on screen at both ends. */
 @Composable
 private fun SeekTimeLabel(fraction: FloatState, durationMs: Long, barWidthPx: Float, modifier: Modifier = Modifier) {
+    // The offset follows every drag tick in the layout phase; the text only
+    // changes when the displayed second does.
+    val label by remember(fraction, durationMs) {
+        derivedStateOf {
+            "${formatSeekTime(ScrubMath.seekTargetMs(fraction.floatValue, durationMs))} / ${formatSeekTime(durationMs)}"
+        }
+    }
     Box(
         modifier
             .offset {
@@ -252,7 +283,7 @@ private fun SeekTimeLabel(fraction: FloatState, durationMs: Long, barWidthPx: Fl
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            "${formatSeekTime(ScrubMath.seekTargetMs(fraction.floatValue, durationMs))} / ${formatSeekTime(durationMs)}",
+            label,
             color = Color.White,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
@@ -278,6 +309,16 @@ internal fun ImagePositionBar(pagerState: PagerState, count: Int, modifier: Modi
     var scrubTarget by remember { mutableStateOf<Float?>(null) }
     val grow = animateFloatAsState(if (pressed) 1f else 0f, tween(AppDurations.fast), label = "imageBarGrow")
     val touchSlop = LocalViewConfiguration.current.touchSlop
+    val haptics = LocalHapticFeedback.current
+    val nearestPage by remember(pagerState, count) {
+        derivedStateOf {
+            (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                .roundToInt().coerceIn(0, count - 1)
+        }
+    }
+    LaunchedEffect(nearestPage) {
+        if (scrubbing) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    }
 
     // One at a time and always the newest: the picture follows the finger without a queue.
     LaunchedEffect(pagerState, count) {
@@ -310,7 +351,10 @@ internal fun ImagePositionBar(pagerState: PagerState, count: Int, modifier: Modi
                         try {
                             val (end, last) = awaitScrub(down, touchSlop) { at ->
                                 scrubTarget = ScrubMath.pagePosition(at.x - left, trackPx, count)
-                                scrubbing = true
+                                if (!scrubbing) {
+                                    scrubbing = true
+                                    ScrubbingState.active = true
+                                }
                             }
                             val page = when (end) {
                                 ScrubEnd.SCRUB ->
@@ -331,6 +375,7 @@ internal fun ImagePositionBar(pagerState: PagerState, count: Int, modifier: Modi
                             }
                             pressed = false
                             scrubbing = false
+                            ScrubbingState.active = false
                         }
                     }
                 }
@@ -340,11 +385,14 @@ internal fun ImagePositionBar(pagerState: PagerState, count: Int, modifier: Modi
                     val centerY = size.height - BottomEdgeLayout.LINE_FROM_BOTTOM.dp.toPx()
                     val left = (size.width - trackWidth.dp.toPx()) / 2
                     val segment = ScrubMath.segmentWidth(count, trackWidth).dp.toPx()
-                    val current = pagerState.currentPage
+                    // Fractional page position, read in the draw phase:
+                    // segment brightness slides with the picture instead of
+                    // snapping when the page flips.
+                    val page = pagerState.currentPage + pagerState.currentPageOffsetFraction
                     val corner = CornerRadius(height / 2)
                     for (index in 0 until count) {
                         drawRoundRect(
-                            color = if (index == current) Color.White else Color.White.copy(alpha = 0.38f),
+                            color = Color.White.copy(alpha = ScrubMath.segmentAlpha(index, page)),
                             topLeft = Offset(
                                 left + ScrubMath.segmentLeft(index, count, trackWidth).dp.toPx(),
                                 centerY - height / 2,
@@ -364,7 +412,7 @@ internal fun ImagePositionBar(pagerState: PagerState, count: Int, modifier: Modi
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             ) {
                 Text(
-                    ScrubMath.pageCounter(pagerState.currentPage, count),
+                    ScrubMath.pageCounter(nearestPage, count),
                     color = Color.White,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,

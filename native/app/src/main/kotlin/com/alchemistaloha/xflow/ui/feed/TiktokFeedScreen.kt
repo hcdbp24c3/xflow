@@ -40,6 +40,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,10 +101,12 @@ private fun goToLogin() {
 @Composable
 fun TiktokFeedScreen() {
     val account by AccountStore.state.collectAsState()
-    val settings by SettingsStore.state.collectAsState()
+    val fetchStrategy by remember {
+        SettingsStore.state.map { it.fetchStrategy }.distinctUntilChanged()
+    }.collectAsState(initial = SettingsStore.state.value.fetchStrategy)
     // A new mode starts at its first item: the pager (and its current index)
     // is recreated instead of carrying the old mode's position over.
-    val pager = remember(settings.fetchStrategy) { MediaPagerController(0) }
+    val pager = remember(fetchStrategy) { MediaPagerController(0) }
 
     Box(Modifier.fillMaxSize().background(AppColors.background)) {
         // This screen reaches a little under the tab bar; these rows are painted like the bar.
@@ -122,10 +126,10 @@ fun TiktokFeedScreen() {
                             Spacer(Modifier.width(8.dp))
                         }
                         ContentStrategyDropdown(
-                            selected = settings.fetchStrategy,
+                            selected = fetchStrategy,
                             onSelected = { mode ->
                                 FeedStore.reportViewIndex(0)
-                                if (mode == settings.fetchStrategy) {
+                                if (mode == fetchStrategy) {
                                     pager.jumpToPage(0)
                                     AppGraph.scope.launch { FeedStore.refresh() }
                                 } else {
@@ -464,8 +468,8 @@ fun TiktokFeedItem(
             isVisible = isVisible,
             autoFullscreen = autoFullscreen,
             onPlaybackError = onPlaybackError,
-            overlay = { onFullscreen, isFullscreen ->
-                TweetTextOverlay(tweet = tweet, onFullscreen = onFullscreen, isFullscreen = isFullscreen)
+            overlay = { onFullscreen, isFullscreen, mediaIndex ->
+                TweetTextOverlay(tweet = tweet, onFullscreen = onFullscreen, isFullscreen = isFullscreen, mediaIndex = mediaIndex)
             },
         )
         if (settings.showDebugInfo && !Fullscreen.isActive) {

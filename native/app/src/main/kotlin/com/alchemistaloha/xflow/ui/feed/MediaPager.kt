@@ -26,6 +26,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import coil3.SingletonImageLoader
 import coil3.request.ImageRequest
@@ -101,6 +102,9 @@ fun MediaPager(
     if (isActive) KeepScreenOn()
     val context = LocalContext.current
     val density = LocalDensity.current.density
+    val configuration = LocalConfiguration.current
+    val preloadWidth = (configuration.screenWidthDp * density).toInt().coerceAtLeast(1)
+    val preloadHeight = (configuration.screenHeightDp * density).toInt().coerceAtLeast(1)
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(
         initialPage = controller.initialIndex.coerceIn(0, (tweets.size - 1).coerceAtLeast(0)),
@@ -127,8 +131,20 @@ fun MediaPager(
                 if (tweet.isVideo && tweet.mediaUrls.isNotEmpty()) {
                     PlayerPool.warmup(tweet.id, tweet.mediaUrls.first())
                 } else if (precacheNow && tweet.mediaUrls.isNotEmpty()) {
+                    // Bounded decode at screen size, and only the first image
+                    // of a neighbour (two for the current post): preloading
+                    // every original of every warm post was the feed's
+                    // biggest memory and jank source.
                     val loader = SingletonImageLoader.get(context)
-                    for (url in tweet.mediaUrls) loader.enqueue(ImageRequest.Builder(context).data(url).build())
+                    val urls = if (i == logic.currentIndex) tweet.mediaUrls.take(2) else tweet.mediaUrls.take(1)
+                    for (url in urls) {
+                        loader.enqueue(
+                            ImageRequest.Builder(context)
+                                .data(url)
+                                .size(preloadWidth, preloadHeight)
+                                .build(),
+                        )
+                    }
                 }
             }
             PlayerPool.cleanupExcept(activeIds)
