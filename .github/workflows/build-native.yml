@@ -1,22 +1,32 @@
 name: Build native APK
 
-# Checks the Kotlin rewrite under native/ and builds an APK to try on a phone.
-# It never publishes anything: no tag, no release. The APK uses the
-# application id suffix ".kt", so it installs next to the released app and
-# next to the Flutter test build (suffix ".ci").
+# Checks the Kotlin app under native/ and builds its APKs (arm64 + 32-bit arm).
+# The APKs are published to ONE rolling GitHub prerelease (tag native-latest),
+# updated in place on every master build, instead of workflow artifacts:
+#   push to master / manual run on master -> test, build, publish the release
+#   pull request (incl. forks)            -> test and build only, publish nothing
+# The APK uses the application id suffix ".kt", so it installs next to the
+# released Flutter app and next to the Flutter test build (suffix ".ci").
 #
 # Signing: every run signs with the same test key (repository secrets
 # CI_KEYSTORE_BASE64, CI_KEYSTORE_PASSWORD, CI_KEY_ALIAS), so a new build
 # installs over the previous one. This is NOT the release key; release.yml
-# and its KEYSTORE_* secrets are untouched. A run without the secrets (a pull
-# request from a fork) falls back to the runner's debug key, which changes
-# on every run.
+# and its KEYSTORE_* secrets are untouched. Publishing requires those
+# secrets; a run without them (a pull request from a fork) falls back to the
+# runner's debug key, which changes on every run, and publishes nothing.
 
 on:
+  push:
+    branches: [master]
+    paths:
+      - 'native/**'
+      - '.github/workflows/build-native.yml'
+      - '.github/scripts/publish-native-release.sh'
   pull_request:
     paths:
       - 'native/**'
       - '.github/workflows/build-native.yml'
+      - '.github/scripts/publish-native-release.sh'
   workflow_dispatch:
     inputs:
       dump_classpath:
@@ -24,18 +34,24 @@ on:
         type: boolean
         default: false
 
+# Read by default; the build job below is the one that may publish the
+# rolling release, and only from master (see its publish step condition).
 permissions:
   contents: read
 
 concurrency:
   group: build-native-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer PR push may cancel the older check, but a master run that could
+  # be publishing the release is never cancelled midway; master runs queue.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     name: Test, build APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: native
@@ -71,6 +87,7 @@ jobs:
         run: ./gradlew :core:test :app:testReleaseUnitTest --stacktrace
 
       - name: Set up the fixed test signing key
+        id: signing
         env:
           CI_KEYSTORE_BASE64: ${{ secrets.CI_KEYSTORE_BASE64 }}
           CI_KEYSTORE_PASSWORD: ${{ secrets.CI_KEYSTORE_PASSWORD }}
@@ -78,8 +95,10 @@ jobs:
         run: |
           if [ -z "$CI_KEYSTORE_BASE64" ] || [ -z "$CI_KEYSTORE_PASSWORD" ] || [ -z "$CI_KEY_ALIAS" ]; then
             echo "::warning::CI signing secrets are not available; the APK is signed with the runner's debug key and will not install over an earlier build."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "signed=true" >> "$GITHUB_OUTPUT"
           umask 077
           printf '%s' "$CI_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/xflow-ci.jks"
           {
@@ -112,21 +131,29 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/xflow-ci.jks" key.properties
 
-      - name: Upload APK (arm64)
-        uses: actions/upload-artifact@v4
-        with:
-          name: xflow-native-arm64-apk
-          path: ${{ runner.temp }}/apk/arm64-v8a/*.apk
-          if-no-files-found: error
-          retention-days: 14
+      # Only a master push or a manual run on master publishes, and only
+      # with the fixed signing key. Pull requests never reach this step.
+      - name: Refuse to publish without the fixed signing key
+        if: >-
+          github.ref == 'refs/heads/master' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          steps.signing.outputs.signed != 'true'
+        run: |
+          echo "::error::Master build has no fixed CI signing key (CI_KEYSTORE_* secrets); not publishing an APK that cannot install over the previous one."
+          exit 1
 
-      - name: Upload APK (32-bit arm)
-        uses: actions/upload-artifact@v4
-        with:
-          name: xflow-native-arm32-apk
-          path: ${{ runner.temp }}/apk/armeabi-v7a/*.apk
-          if-no-files-found: error
-          retention-days: 14
+      - name: Publish APKs to the rolling native-latest prerelease
+        if: >-
+          github.ref == 'refs/heads/master' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          steps.signing.outputs.signed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          bash ../.github/scripts/publish-native-release.sh \
+            "$RUNNER_TEMP/apk/arm64-v8a/xflow-native-arm64-v8a.apk" \
+            "$RUNNER_TEMP/apk/armeabi-v7a/xflow-native-armeabi-v7a.apk"
 
       - name: Upload R8 mapping (which classes and methods were kept, renamed or removed)
         uses: actions/upload-artifact@v4
