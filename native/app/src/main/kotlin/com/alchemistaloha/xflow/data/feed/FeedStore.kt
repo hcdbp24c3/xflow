@@ -4,6 +4,7 @@ import com.alchemistaloha.xflow.core.client.FetchDiagnostics
 import com.alchemistaloha.xflow.core.client.FetchOutcome
 import com.alchemistaloha.xflow.core.discovery.FeedModePolicy
 import com.alchemistaloha.xflow.core.discovery.FeedPipeline
+import com.alchemistaloha.xflow.core.feed.FeedSnapshotLogic
 import com.alchemistaloha.xflow.core.feed.InteractionToggler
 import com.alchemistaloha.xflow.core.feed.TweetInteractions
 import com.alchemistaloha.xflow.core.feed.copyWith
@@ -150,12 +151,75 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
             .toSet()
     }
 
+    private fun activeAccountKey(): String? =
+        TwitterAccount.currentAccount?.let { AccountLogic.ownerKey(it) }
+
+    private fun snapshotKey(settings: SettingsState, accountKey: String? = activeAccountKey()): String =
+        FeedSnapshotLogic.key(accountKey, settings.fetchStrategy, settings.filters)
+
+    /** Last shown feed for this exact account/mode/filters, if still usable. */
+    private suspend fun loadSnapshot(settings: SettingsState): FeedState? {
+        val accountKey = activeAccountKey()
+        val snapshot = Repository.getFeedSnapshot(snapshotKey(settings, accountKey)) ?: return null
+        if (!FeedSnapshotLogic.isUsable(
+                snapshot, accountKey, settings.fetchStrategy, settings.filters,
+                System.currentTimeMillis(),
+            )
+        ) {
+            return null
+        }
+        val tweets = snapshot.tweets.map { it.copy(source = "Snapshot") }
+        warmFirstVideos(tweets)
+        AppLogger.log(
+            "XFLOW: Feed snapshot restored mode=${settings.fetchStrategy.name} items=${tweets.size}",
+        )
+        return FeedState(
+            tweets = tweets,
+            cursorBottom = snapshot.cursorBottom,
+            isRefreshing = true,
+        )
+    }
+
+    private suspend fun saveSnapshot(
+        settings: SettingsState,
+        accountKey: String?,
+        tweets: List<Tweet>,
+        cursorBottom: String?,
+    ) {
+        if (tweets.isEmpty()) return
+        if (activeAccountKey() != accountKey) return
+        Repository.putFeedSnapshot(
+            FeedSnapshotLogic.create(
+                accountKey = accountKey,
+                mode = settings.fetchStrategy,
+                filters = settings.filters,
+                cursorBottom = cursorBottom,
+                tweets = tweets,
+                nowMillis = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    private fun warmFirstVideos(tweets: List<Tweet>) {
+        var warmed = 0
+        for (tweet in tweets) {
+            if (warmed >= 3) break
+            if (tweet.isVideo && tweet.mediaUrls.isNotEmpty()) {
+                PlayerPool.warmup(tweet.id, tweet.mediaUrls.first())
+                warmed++
+            }
+        }
+    }
+
     override suspend fun build(settings: SettingsState): FeedState {
         AppLogger.log("XFLOW: Building FeedNotifier. fetchStrategy: FeedSort.${settings.fetchStrategy}")
 
-        // X's own timelines start empty and are filled only by X's answer.
-        // Seeding them from the subscription cache is what made For You show
-        // nothing but followed accounts.
+        // Instant start: the last feed this exact account/mode/filters showed.
+        // For X-native modes this is that timeline's own last answer, never
+        // the subscription cache (which made For You show only followed
+        // accounts). Fresh posts replace/extend it in the background.
+        loadSnapshot(settings)?.let { return it }
+
         if (FeedModePolicy.isXNative(settings.fetchStrategy)) {
             return FeedState(tweets = emptyList(), cursorBottom = null, isRefreshing = true)
         }
@@ -171,22 +235,14 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
             val localTagged = localPool.map { it.copy(source = "Cache") }
             AppLogger.log("XFLOW: Cold start: Retrieved ${localPool.size} local candidates")
 
-            // EARLY MEDIA WARMUP (main thread: builds run on AppGraph.scope)
-            if (localTagged.isNotEmpty()) {
-                var i = 0
-                while (i < localTagged.size && i < 3) {
-                    val tweet = localTagged[i]
-                    if (tweet.isVideo && tweet.mediaUrls.isNotEmpty()) {
-                        PlayerPool.warmup(tweet.id, tweet.mediaUrls.first())
-                    }
-                    i++
-                }
-            }
+            warmFirstVideos(localTagged)
 
             return FeedState(
                 tweets = localTagged,
                 cursorBottom = null,
-                isRefreshing = localTagged.isEmpty(),
+                // onBuilt always refreshes in the background; the top progress
+                // line is the only sign of it when posts are already visible.
+                isRefreshing = true,
             )
         } catch (e: CancellationException) {
             throw e
@@ -212,7 +268,8 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
         if (currentState == null || currentState.isRefreshing) return@inBuild
 
         mutableState.value = Async.Data(currentState.copyWith(isRefreshing = true))
-        refreshInBackground(resetHead = true)
+        // Keep the post on screen; fresh posts land after the protected head.
+        refreshInBackground(resetHead = currentState.tweets.isEmpty())
     }
 
     /** One page for the current mode. X-native modes ask X; Subs modes search subscriptions. */
@@ -268,6 +325,7 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
     private suspend fun refreshInBackground(resetHead: Boolean = false) {
         val gen = generation
         val settings = SettingsStore.state.value
+        val accountKey = activeAccountKey()
 
         AppLogger.log(
             "XFLOW: Background refresh started. source=${settings.fetchStrategy} filters=${settings.filters.joinToString(",") { it.name }} " +
@@ -311,14 +369,19 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
                         resetHead = resetHead,
                     )
                 }
+                val shownCursor = if (freshPool.isEmpty()) current.cursorBottom
+                else freshResponse.cursorBottom
                 mutableState.value = Async.Data(
                     current.copyWith(
                         tweets = shown,
-                        cursorBottom = freshResponse.cursorBottom,
+                        cursorBottom = shownCursor,
                         isRefreshing = false,
                     )
                 )
                 logXNative(settings.fetchStrategy, "refresh", freshPool, shown)
+                if (freshPool.isNotEmpty()) {
+                    saveSnapshot(settings, accountKey, shown, shownCursor)
+                }
                 return
             }
 
@@ -373,6 +436,7 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
                     )
                 )
                 AppLogger.log("XFLOW: Feed state updated from background refresh. Total: ${processed.size}")
+                saveSnapshot(settings, accountKey, processed, freshResponse.cursorBottom)
             }
         } catch (e: CancellationException) {
             throw e
@@ -393,11 +457,12 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
         if (currentState == null || currentState.isLoadingMore) return@inBuild
 
         val settings = SettingsStore.state.value
+        val accountKey = activeAccountKey()
 
         mutableState.value = Async.Data(currentState.copyWith(isLoadingMore = true))
 
         if (FeedModePolicy.isXNative(settings.fetchStrategy)) {
-            fetchMoreXNative(gen, settings)
+            fetchMoreXNative(gen, settings, accountKey)
             return@inBuild
         }
 
@@ -504,6 +569,7 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
                 )
             )
             AppLogger.log("XFLOW: fetchMore complete. Added $added tweets. Total: ${combined.size}")
+            saveSnapshot(settings, accountKey, combined, currentCursor)
         } catch (e: CancellationException) {
             if (isCurrent(gen)) value?.let { mutableState.value = Async.Data(it.copyWith(isLoadingMore = false)) }
             throw e
@@ -519,7 +585,7 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
      * X's order, dropping ids already shown. A stuck or missing cursor ends
      * pagination instead of rotating back to the first page.
      */
-    private suspend fun fetchMoreXNative(gen: Int, settings: SettingsState) {
+    private suspend fun fetchMoreXNative(gen: Int, settings: SettingsState, accountKey: String?) {
         val start = value ?: return
         var cursor = start.cursorBottom
         if (cursor == null) {
@@ -569,6 +635,7 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
             latest.copyWith(tweets = shown, cursorBottom = cursor, isLoadingMore = false),
         )
         logXNative(settings.fetchStrategy, "fetchMore", freshAll, shown)
+        if (freshAll.isNotEmpty()) saveSnapshot(settings, accountKey, shown, cursor)
     }
 
     /**

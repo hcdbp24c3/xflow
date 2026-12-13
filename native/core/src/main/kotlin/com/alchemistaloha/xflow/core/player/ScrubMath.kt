@@ -38,6 +38,31 @@ object BottomEdgeLayout {
      */
     const val TAB_LABEL_SAFE_BOTTOM = 8f
 
+    /** Minimum room below the whole tab row, even if Samsung reports a smaller gesture inset. */
+    const val MIN_BOTTOM_ROOM = 12f
+
+    /** Room reserved below the tab row for the system navigation / gesture area. */
+    fun bottomRoom(navigationInset: Float): Float =
+        maxOf(navigationInset.coerceAtLeast(0f), MIN_BOTTOM_ROOM)
+
+    /** Full height occupied by the bottom bar, including navigation room. */
+    fun tabBarTotalHeight(navigationInset: Float): Float =
+        TAB_BAR_HEIGHT + bottomRoom(navigationInset)
+
+    /**
+     * Bottom padding for the feed viewport in the shell. The viewport ends
+     * [TAB_OVERLAP] below the visible tab-bar edge, solely so the scrub strip
+     * and thumb can occupy the guard rows; page bodies stop at the edge.
+     */
+    fun feedViewportBottomPadding(navigationInset: Float): Float =
+        tabBarTotalHeight(navigationInset) - TAB_OVERLAP
+
+    /** Distance from the visible tab-bar edge to the first tappable tab row. */
+    const val TAB_CONTENT_TOP = TAB_GUARD
+
+    /** Distance from the visible tab-bar edge to the bottom of icon+label content. */
+    const val TAB_CONTENT_BOTTOM = TAB_BAR_HEIGHT - TAB_LABEL_SAFE_BOTTOM
+
     /** Touch strip above the edge. The tap layer and the caption stop here. */
     const val TOUCH_ABOVE_EDGE = 32f
 

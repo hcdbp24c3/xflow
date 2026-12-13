@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -109,8 +110,6 @@ fun TiktokFeedScreen() {
     val pager = remember(fetchStrategy) { MediaPagerController(0) }
 
     Box(Modifier.fillMaxSize().background(AppColors.background)) {
-        // This screen reaches a little under the tab bar; these rows are painted like the bar.
-        TabBarEdge(Modifier.align(Alignment.BottomCenter))
         MediaFeed(pager)
 
         if (!Fullscreen.isActive) {
@@ -344,9 +343,7 @@ private fun MediaFeed(pager: MediaPagerController) {
         !Navigator.canPop
 
     when (val async = feed) {
-        is Async.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(Modifier.size(26.dp), strokeWidth = 2.5.dp)
-        }
+        is Async.Loading -> FeedSkeleton()
 
         is Async.Error -> EmptyState(
             icon = Icons.Rounded.CloudOff,
@@ -384,6 +381,44 @@ private fun MediaFeed(pager: MediaPagerController) {
     }
 }
 
+
+/**
+ * First paint with no snapshot to restore: black feed, caption/action-rail
+ * placeholders and a small progress line. The top bar and mode dropdown stay
+ * visible above it; there is no explanatory text to read on every cold start.
+ */
+@Composable
+private fun FeedSkeleton() {
+    val placeholder = AppColors.surfaceHighest.copy(alpha = 0.55f)
+    Box(Modifier.fillMaxSize().background(AppColors.background)) {
+        TopProgressLine(Modifier.align(Alignment.TopCenter).statusBarsPadding())
+        CircularProgressIndicator(
+            Modifier.align(Alignment.Center).size(26.dp),
+            strokeWidth = 2.5.dp,
+        )
+        Column(
+            Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 16.dp, end = 84.dp, bottom = 56.dp),
+        ) {
+            Box(Modifier.width(120.dp).height(14.dp).clip(RoundedCornerShape(7.dp)).background(placeholder))
+            Spacer(Modifier.height(10.dp))
+            Box(Modifier.fillMaxWidth(0.85f).height(12.dp).clip(RoundedCornerShape(6.dp)).background(placeholder))
+            Spacer(Modifier.height(8.dp))
+            Box(Modifier.fillMaxWidth(0.55f).height(12.dp).clip(RoundedCornerShape(6.dp)).background(placeholder))
+        }
+        Column(
+            Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = 52.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            repeat(4) {
+                Box(Modifier.size(46.dp).clip(CircleShape).background(placeholder))
+                Spacer(Modifier.height(18.dp))
+            }
+        }
+    }
+}
+
 /** The feed with nothing in it: what it is doing, or why it has nothing, and a way to try again. */
 @Composable
 private fun EmptyFeed(isRefreshing: Boolean) {
@@ -397,17 +432,10 @@ private fun EmptyFeed(isRefreshing: Boolean) {
     val subscriptionCount = if (subscriptions.isLoading) null else subscriptions.allSubscriptions.size
 
     if (isRefreshing) {
-        EmptyState(
-            loading = true,
-            message = "Fetching latest media...",
-            detail = when {
-                account == null -> "Not logged in to X."
-                !usesSubscriptions -> "Asking X for the ${SettingsFormat.feedSortLabel(settings.fetchStrategy)} timeline."
-                subscriptionCount == null -> null
-                subscriptionCount == 0 -> "No subscriptions yet: looking up the accounts you follow."
-                else -> "Searching posts from $subscriptionCount subscriptions."
-            },
-        )
+        // No snapshot for this account/mode yet: a quiet skeleton under the
+        // top bar, not a "fetching" screen. Real failures get the empty
+        // state below once the refresh has actually finished.
+        FeedSkeleton()
         return
     }
 
