@@ -120,7 +120,7 @@ class MediaPagerLogic(initialIndex: Int = 0) {
         val around = center ?: currentIndex
         val out = LinkedHashSet<Int>()
         if (currentIndex in 0 until itemCount) out.add(currentIndex)
-        for (i in around - 1..around + 3) if (i in 0 until itemCount) out.add(i)
+        for (i in around - 1..around + 2) if (i in 0 until itemCount) out.add(i)
         poolCenter = around
         return out.toList()
     }
@@ -162,28 +162,51 @@ data class CaptionSpan(val text: String, val kind: Kind, val target: String = te
     enum class Kind { TEXT, HASHTAG, MENTION, URL }
 }
 
-private val whitespace = Regex("(\\s+)")
-private val trailingPunctuation = Regex("[.,!?;:)\\]]+$")
+private val captionToken = Regex(
+    """https?://[^\s<>"']+|(?<![\p{L}\p{N}_])[@#][\p{L}\p{N}_]+""",
+    RegexOption.IGNORE_CASE,
+)
 
-fun parseCaption(text: String): List<CaptionSpan> {
-    val words = ArrayList<String>()
-    var lastEnd = 0
-    for (m in whitespace.findAll(text)) {
-        if (m.range.first > lastEnd) words.add(text.substring(lastEnd, m.range.first))
-        words.add(m.value)
-        lastEnd = m.range.last + 1
-    }
-    if (lastEnd < text.length) words.add(text.substring(lastEnd))
-    return words.map { word ->
-        when {
-            word.startsWith("#") && word.length > 1 -> CaptionSpan(word, CaptionSpan.Kind.HASHTAG)
-            word.startsWith("@") && word.length > 1 ->
-                CaptionSpan(word, CaptionSpan.Kind.MENTION, word.replaceFirst("@", ""))
-            word.startsWith("http://") || word.startsWith("https://") -> {
-                val clean = word.replace(trailingPunctuation, "")
-                CaptionSpan(clean, CaptionSpan.Kind.URL, clean)
-            }
-            else -> CaptionSpan(word, CaptionSpan.Kind.TEXT)
+private fun cleanCaptionUrl(raw: String): String {
+    var url = raw
+    while (url.isNotEmpty()) {
+        val last = url.last()
+        val drop = when {
+            last in ".,!?;:。，！？；：" -> true
+            last == ')' -> url.count { it == '(' } < url.count { it == ')' }
+            last == ']' -> url.count { it == '[' } < url.count { it == ']' }
+            last == '}' -> url.count { it == '{' } < url.count { it == '}' }
+            else -> false
         }
+        if (!drop) break
+        url = url.dropLast(1)
     }
+    return url
+}
+
+/**
+ * Splits post text into plain text and tappable URLs, mentions and hashtags.
+ * Entities may touch punctuation or other words ("link:https://…", "(@bob),");
+ * every character of the input is kept, in order.
+ */
+fun parseCaption(text: String): List<CaptionSpan> {
+    if (text.isEmpty()) return emptyList()
+    val out = ArrayList<CaptionSpan>()
+    var cursor = 0
+    for (match in captionToken.findAll(text)) {
+        val raw = match.value
+        val isUrl = raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)
+        val token = if (isUrl) cleanCaptionUrl(raw) else raw
+        if (token.isEmpty() || (isUrl && token.length <= "https://".length)) continue
+        val start = match.range.first
+        if (start > cursor) out += CaptionSpan(text.substring(cursor, start), CaptionSpan.Kind.TEXT)
+        out += when {
+            isUrl -> CaptionSpan(token, CaptionSpan.Kind.URL, token)
+            token.startsWith("@") -> CaptionSpan(token, CaptionSpan.Kind.MENTION, token.drop(1))
+            else -> CaptionSpan(token, CaptionSpan.Kind.HASHTAG, token.drop(1))
+        }
+        cursor = start + token.length
+    }
+    if (cursor < text.length) out += CaptionSpan(text.substring(cursor), CaptionSpan.Kind.TEXT)
+    return out
 }

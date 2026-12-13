@@ -56,7 +56,7 @@ class FeedPagingTest {
 
     @Test fun warmsThePoolAroundTheFirstItem() {
         val logic = MediaPagerLogic()
-        assertEquals(listOf(0, 1, 2, 3), logic.warmWindow(10))
+        assertEquals(listOf(0, 1, 2), logic.warmWindow(10))
     }
 
     @Test fun doesNothingHeavyWhileThePageIsBeingDragged() {
@@ -93,14 +93,14 @@ class FeedPagingTest {
         logic.onScroll(0.9) { true }
         assertEquals(CommitResult.Changed(1), logic.commit(1, 10))
         assertEquals(1, logic.currentIndex)
-        assertEquals(listOf(1, 0, 2, 3, 4), logic.warmWindow(10))
+        assertEquals(listOf(1, 0, 2, 3), logic.warmWindow(10))
         assertEquals(1, logic.poolCenter)
     }
 
     @Test fun jumpToPageIsPickedUpAsTheCurrentItem() {
         val logic = MediaPagerLogic()
         assertEquals(CommitResult.Changed(5), logic.commit(5, 10))
-        assertEquals(listOf(5, 4, 6, 7, 8), logic.warmWindow(10))
+        assertEquals(listOf(5, 4, 6, 7), logic.warmWindow(10))
     }
 
     @Test fun catchesUpWhenSwipedSeveralPagesWithoutLanding() {
@@ -109,7 +109,7 @@ class FeedPagingTest {
         val actions = logic.onScroll(2.4) { false }
         assertEquals(listOf<ScrollAction>(ScrollAction.CatchUpPool(2)), actions)
         // The current item stays warm even though the window moved on.
-        assertEquals(listOf(0, 1, 2, 3, 4, 5), logic.warmWindow(10, center = 2))
+        assertEquals(listOf(0, 1, 2, 3, 4), logic.warmWindow(10, center = 2))
         assertEquals(2, logic.poolCenter)
     }
 
@@ -145,17 +145,29 @@ class FeedPagingTest {
         val spans = parseCaption("hi #tag @bob https://x.com/a). #")
         assertEquals(
             listOf(
-                CaptionSpan("hi", CaptionSpan.Kind.TEXT),
-                CaptionSpan(" ", CaptionSpan.Kind.TEXT),
-                CaptionSpan("#tag", CaptionSpan.Kind.HASHTAG),
+                CaptionSpan("hi ", CaptionSpan.Kind.TEXT),
+                CaptionSpan("#tag", CaptionSpan.Kind.HASHTAG, "tag"),
                 CaptionSpan(" ", CaptionSpan.Kind.TEXT),
                 CaptionSpan("@bob", CaptionSpan.Kind.MENTION, "bob"),
                 CaptionSpan(" ", CaptionSpan.Kind.TEXT),
                 CaptionSpan("https://x.com/a", CaptionSpan.Kind.URL),
-                CaptionSpan(" ", CaptionSpan.Kind.TEXT),
-                CaptionSpan("#", CaptionSpan.Kind.TEXT),
+                CaptionSpan("). #", CaptionSpan.Kind.TEXT),
             ),
             spans,
         )
+    }
+}
+
+class CaptionParserExtraTest {
+    @org.junit.Test fun embeddedEntitiesAndPunctuationAreKept() {
+        val text = "link:https://t.co/abc, (@bob) #tag! mail a@b"
+        val spans = parseCaption(text)
+        org.junit.Assert.assertEquals(text, spans.joinToString("") { it.text })
+        org.junit.Assert.assertEquals(
+            listOf(CaptionSpan.Kind.URL, CaptionSpan.Kind.MENTION, CaptionSpan.Kind.HASHTAG),
+            spans.filter { it.kind != CaptionSpan.Kind.TEXT }.map { it.kind },
+        )
+        org.junit.Assert.assertEquals("bob", spans.first { it.kind == CaptionSpan.Kind.MENTION }.target)
+        org.junit.Assert.assertEquals("tag", spans.first { it.kind == CaptionSpan.Kind.HASHTAG }.target)
     }
 }

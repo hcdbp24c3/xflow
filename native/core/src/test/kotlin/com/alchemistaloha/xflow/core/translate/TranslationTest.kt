@@ -104,6 +104,51 @@ class TranslationTest {
         )
     }
 
+    // ---- links survive translation ----
+
+    @Test
+    fun `a dropped link is appended to the translation`() {
+        assertEquals(
+            "Bản dịch\nhttps://t.co/dWJYTvXtHh",
+            TranslateLogic.preserveLinks("原文 https://t.co/dWJYTvXtHh", "Bản dịch"),
+        )
+    }
+
+    @Test
+    fun `a kept or expanded link is not duplicated`() {
+        assertEquals(
+            "See https://t.co/abc.",
+            TranslateLogic.preserveLinks("見て https://t.co/abc", "See https://t.co/abc."),
+        )
+        assertEquals(
+            "See https://example.com/full",
+            TranslateLogic.preserveLinks("見て https://t.co/abc", "See https://example.com/full"),
+        )
+    }
+
+    @Test
+    fun `only the shortfall of several links is appended`() {
+        assertEquals(
+            "One https://example.com/a\nhttps://t.co/b",
+            TranslateLogic.preserveLinks(
+                "https://t.co/a https://t.co/b",
+                "One https://example.com/a",
+            ),
+        )
+        assertEquals(
+            "None\nhttps://t.co/a\nhttps://t.co/b",
+            TranslateLogic.preserveLinks("https://t.co/a, https://t.co/b.", "None"),
+        )
+    }
+
+    @Test
+    fun `urls are read without sentence punctuation`() {
+        assertEquals(
+            listOf("https://x.com/a_(b)", "https://t.co/c"),
+            TranslateLogic.urlsIn("(https://x.com/a_(b)), then https://t.co/c。"),
+        )
+    }
+
     // ---- when to offer it ----
 
     @Test
