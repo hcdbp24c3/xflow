@@ -1,18 +1,15 @@
 package com.alchemistaloha.xflow.ui.feed
 
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,18 +19,26 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -41,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -48,6 +54,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.alchemistaloha.xflow.AppGraph
@@ -73,7 +80,7 @@ import com.alchemistaloha.xflow.ui.nav.Navigator
 import com.alchemistaloha.xflow.ui.settings.DiscoveryDebugOverlay
 import com.alchemistaloha.xflow.ui.settings.SettingsScreen
 import com.alchemistaloha.xflow.ui.theme.AppColors
-import com.alchemistaloha.xflow.ui.theme.AppLogoWordmark
+import com.alchemistaloha.xflow.ui.theme.AppLogoMark
 import com.alchemistaloha.xflow.ui.theme.AppRadius
 import com.alchemistaloha.xflow.ui.theme.EmptyState
 import com.alchemistaloha.xflow.ui.theme.FeedTopBar
@@ -105,7 +112,32 @@ fun TiktokFeedScreen() {
         if (!Fullscreen.isActive) {
             FeedTopBar(
                 modifier = Modifier.align(Alignment.TopCenter),
-                leading = { AppLogoWordmark(Modifier.padding(start = 8.dp)) },
+                leading = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // The wordmark would crowd out the account and action
+                        // buttons on a phone; the mark alone keeps the brand.
+                        // Logged out, Login needs the room more than the mark.
+                        if (account != null) {
+                            AppLogoMark(Modifier.padding(start = 4.dp), size = 22.dp)
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        ContentStrategyDropdown(
+                            selected = settings.fetchStrategy,
+                            onSelected = { mode ->
+                                FeedStore.reportViewIndex(0)
+                                if (mode == settings.fetchStrategy) {
+                                    pager.jumpToPage(0)
+                                    AppGraph.scope.launch { FeedStore.refresh() }
+                                } else {
+                                    // Same setting as Settings -> Content
+                                    // Strategy; the store rebuilds, resets its
+                                    // cursor/list and fetches the new mode.
+                                    SettingsStore.updateDiscoveryParam(fetchStrategy = mode)
+                                }
+                            },
+                        )
+                    }
+                },
                 actions = {
                     account?.let { active ->
                         PressableScale(
@@ -150,102 +182,152 @@ fun TiktokFeedScreen() {
                     )
                 },
             )
-            ContentStrategySwitcher(
-                selected = settings.fetchStrategy,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(start = 12.dp, top = 54.dp, end = 12.dp),
-                onSelected = { mode ->
-                    FeedStore.reportViewIndex(0)
-                    if (mode == settings.fetchStrategy) {
-                        pager.jumpToPage(0)
-                        AppGraph.scope.launch { FeedStore.refresh() }
-                    } else {
-                        // Same setting as Settings -> Content Strategy; the
-                        // store rebuilds, resets its cursor/list and fetches
-                        // the new mode. X-native modes start empty.
-                        SettingsStore.updateDiscoveryParam(fetchStrategy = mode)
-                    }
-                },
-            )
         }
     }
 }
 
 /**
- * Quick Content Strategy switcher floating under the top bar: one glass pill
- * row, horizontally scrollable, selected mode filled. It only occupies its
- * own 48dp strip, so caption, action rail, seek bar and vertical swipes
- * elsewhere are untouched; it is hidden in fullscreen with the top bar.
+ * Content Strategy as a compact drop-down in the feed's top row, beside
+ * Refresh, Bookmarks and Settings. Keeping it in that row leaves the media
+ * unobstructed below. The chip is capped so the longest label still fits a
+ * phone-width row with the account/Login control and three icon buttons.
  */
 @Composable
-private fun ContentStrategySwitcher(
+private fun ContentStrategyDropdown(
     selected: FeedSort,
     modifier: Modifier = Modifier,
     onSelected: (FeedSort) -> Unit,
 ) {
-    val modes = FeedModePolicy.quickSwitchOrder
-    val listState = rememberLazyListState()
-    LaunchedEffect(selected) {
-        val index = modes.indexOf(selected)
-        if (index >= 0 && listState.layoutInfo.visibleItemsInfo.none { it.index == index }) {
-            listState.animateScrollToItem(index)
+    var expanded by remember { mutableStateOf(false) }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(160),
+        label = "contentStrategyChevron",
+    )
+    val selectedLabel = FeedModePolicy.quickSwitchLabel(selected)
+
+    Box(modifier) {
+        Row(
+            Modifier
+                .height(46.dp)
+                .widthIn(min = 92.dp, max = 132.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color.Black.copy(alpha = 0.52f), RoundedCornerShape(999.dp))
+                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                .clickable(role = Role.DropdownList) { expanded = true }
+                .semantics {
+                    contentDescription =
+                        "Content strategy: ${SettingsFormat.feedSortLabel(selected)}. Change content strategy"
+                    this.selected = true
+                }
+                .padding(start = 12.dp, end = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                selectedLabel,
+                modifier = Modifier.weight(1f, fill = false),
+                color = Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(
+                Icons.Filled.ArrowDropDown,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.86f),
+                modifier = Modifier.size(20.dp).rotate(chevronRotation),
+            )
         }
-    }
-    LazyRow(
-        state = listState,
-        modifier = modifier
-            .widthIn(max = 560.dp)
-            .fillMaxWidth()
-            .height(48.dp)
-            .clip(RoundedCornerShape(999.dp))
-            .background(Color.Black.copy(alpha = 0.48f), RoundedCornerShape(999.dp))
-            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(999.dp)),
-        contentPadding = PaddingValues(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        itemsIndexed(modes, key = { _, mode -> mode.name }) { _, mode ->
-            val isSelected = mode == selected
-            val bg by animateColorAsState(
-                targetValue = if (isSelected) Color.White else Color.Transparent,
-                animationSpec = tween(160),
-                label = "modeChipBg",
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier
+                .widthIn(min = 252.dp, max = 320.dp)
+                .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(18.dp)),
+            shape = RoundedCornerShape(18.dp),
+            containerColor = Color(0xF218181B),
+            tonalElevation = 0.dp,
+            shadowElevation = 12.dp,
+        ) {
+            Text(
+                "Content Strategy",
+                modifier = Modifier.padding(start = 16.dp, top = 10.dp, end = 16.dp, bottom = 4.dp),
+                color = AppColors.textSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.4.sp,
             )
-            val fg by animateColorAsState(
-                targetValue = if (isSelected) Color.Black else Color.White.copy(alpha = 0.82f),
-                animationSpec = tween(160),
-                label = "modeChipFg",
-            )
-            val label = FeedModePolicy.quickSwitchLabel(mode)
-            Box(
-                Modifier
-                    .height(40.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(bg, RoundedCornerShape(999.dp))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        role = Role.Tab,
-                    ) { onSelected(mode) }
-                    .semantics {
-                        contentDescription = "Content strategy: ${SettingsFormat.feedSortLabel(mode)}"
-                        this.selected = isSelected
-                    }
-                    .padding(horizontal = 14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    label,
-                    color = fg,
-                    fontSize = 13.sp,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                    maxLines = 1,
+            FeedModePolicy.quickSwitchOrder.forEachIndexed { index, mode ->
+                if (index == 3) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        color = AppColors.outline,
+                    )
+                }
+                val isSelected = mode == selected
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(
+                                FeedModePolicy.quickSwitchLabel(mode),
+                                color = if (isSelected) Color.White else AppColors.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                            Text(
+                                contentStrategyDescription(mode),
+                                color = AppColors.textSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelected(mode)
+                    },
+                    modifier = Modifier
+                        .padding(horizontal = 6.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isSelected) Color.White.copy(alpha = 0.09f) else Color.Transparent)
+                        .semantics {
+                            contentDescription =
+                                "Content strategy: ${SettingsFormat.feedSortLabel(mode)}"
+                            this.selected = isSelected
+                        },
+                    leadingIcon = {
+                        if (isSelected) {
+                            Icon(
+                                Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = AppColors.accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        } else {
+                            Spacer(Modifier.size(20.dp))
+                        }
+                    },
+                    colors = MenuDefaults.itemColors(
+                        textColor = AppColors.textPrimary,
+                        leadingIconColor = AppColors.accent,
+                    ),
                 )
             }
         }
     }
+}
+
+private fun contentStrategyDescription(mode: FeedSort): String = when (mode) {
+    FeedSort.algorithmic -> "Recommended by X"
+    FeedSort.chronological -> "Accounts you follow"
+    FeedSort.videomixer -> "X video recommendations"
+    FeedSort.latest -> "Subscriptions · newest first"
+    FeedSort.popular -> "Subscriptions · most liked"
+    FeedSort.trending -> "Subscriptions · trending now"
 }
 
 @Composable

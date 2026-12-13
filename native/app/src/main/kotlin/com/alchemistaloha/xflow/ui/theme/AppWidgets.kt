@@ -140,7 +140,7 @@ fun FeedTopBar(
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(topInset + 116.dp)
+                .height(topInset + 88.dp)
                 .background(Brush.verticalGradient(listOf(Color(0x8C000000), Color(0x00000000)))),
         )
         Row(
