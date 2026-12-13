@@ -1,7 +1,9 @@
 package com.alchemistaloha.xflow.data.subscriptions
 
 import com.alchemistaloha.xflow.AppGraph
+import com.alchemistaloha.xflow.core.account.AccountLogic
 import com.alchemistaloha.xflow.core.model.Subscription
+import com.alchemistaloha.xflow.data.client.AccountStore
 import com.alchemistaloha.xflow.core.subscriptions.SubscriptionListState
 import com.alchemistaloha.xflow.core.subscriptions.SubscriptionSort
 import com.alchemistaloha.xflow.core.util.AppLogger
@@ -29,8 +31,12 @@ object SubscriptionListStore {
 
     private suspend fun load() {
         try {
+            val account = AccountStore.state.value
             val (subscriptions, views) = coroutineScope {
-                val subs = async { Repository.getSubscriptions() }
+                val subs = async {
+                    if (account == null) emptyList()
+                    else Repository.getSubscriptionsForAccount(AccountLogic.ownerKey(account))
+                }
                 val played = async { Repository.getPlayedCountsByUser() }
                 subs.await() to played.await()
             }
@@ -53,8 +59,12 @@ object SubscriptionListStore {
 
     fun toggleOrder() = _state.update { it.copyWith(isAscending = !it.isAscending) }
 
+    /** Refresh means: take the following list from X again, then reload. */
     suspend fun refresh() {
-        _state.update { it.copyWith(isLoading = true) }
+        val account = AccountStore.state.value
+        if (account != null) {
+            FollowingSync.sync(account, force = true)
+        }
         load()
     }
 
@@ -74,10 +84,18 @@ object SubscriptionListStore {
 
         AppGraph.scope.launch {
             try {
-                if (exists) {
-                    Repository.deleteSubscriptionByScreenName(sub.screenName)
+                val account = AccountStore.state.value
+                if (account == null) {
+                    // No owner yet: keep the row as legacy; it is assigned
+                    // to the first account that signs in.
+                    if (exists) Repository.deleteSubscriptionByScreenName(sub.screenName)
+                    else Repository.insertSubscription(sub)
+                } else if (exists) {
+                    Repository.removeSubscriptionForAccount(
+                        AccountLogic.ownerKey(account), sub.screenName,
+                    )
                 } else {
-                    Repository.insertSubscription(sub)
+                    Repository.addSubscriptionForAccount(AccountLogic.ownerKey(account), sub)
                     com.alchemistaloha.xflow.data.feed.FeedStore.onSubscriptionsChanged()
                 }
             } catch (e: CancellationException) {

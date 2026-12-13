@@ -47,6 +47,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.alchemistaloha.xflow.AppGraph
 import com.alchemistaloha.xflow.core.util.AppLogger
+import com.alchemistaloha.xflow.core.account.AccountLogic
+import com.alchemistaloha.xflow.data.client.AccountStore
 import com.alchemistaloha.xflow.data.db.Repository
 import com.alchemistaloha.xflow.data.feed.twitterClient
 import com.alchemistaloha.xflow.ui.nav.Navigator
@@ -76,7 +78,7 @@ private class ImportException(message: String) : Exception(message) {
 
 private val usernameChar = Regex("[a-zA-Z0-9_]")
 
-/** Copies another account's following list into the local subscriptions. */
+/** Optional: copies another account's following list into the active account's subscriptions. */
 @Composable
 fun SubscriptionImportScreen() {
     var fromScreenName by remember { mutableStateOf<String?>(null) }
@@ -105,7 +107,14 @@ fun SubscriptionImportScreen() {
 
                 val following = client.fetchFollowing(user.id)
                 val count = if (following.isNotEmpty()) {
-                    Repository.insertSubscriptions(following)
+                    val active = AccountStore.state.value
+                    if (active == null) {
+                        Repository.insertSubscriptions(following)
+                    } else {
+                        Repository.addSubscriptionsForAccount(
+                            AccountLogic.ownerKey(active), following,
+                        )
+                    }
                     AppLogger.log("IMPORT done: saved ${following.size} subscriptions")
                     // The Flutter screen left the list and the feed as they were, so an
                     // empty feed stayed empty until the app was restarted.
@@ -129,7 +138,7 @@ fun SubscriptionImportScreen() {
 
     Box(Modifier.fillMaxSize().background(AppColors.background).navigationBarsPadding()) {
         Column(Modifier.fillMaxSize()) {
-            AppTopBar(title = "Import Subscriptions", onBack = { Navigator.pop() })
+            AppTopBar(title = "Import from another account", onBack = { Navigator.pop() })
             Column(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
             ) {
@@ -149,7 +158,8 @@ fun SubscriptionImportScreen() {
                     )
                     VSpace(16.dp)
                     Text(
-                        "Enter a username to sync their following list into your XFlow subscriptions.",
+                        "Optional. Your own following list syncs automatically from your account. " +
+                            "Enter a username only to also add who they follow.",
                         textAlign = TextAlign.Center,
                         style = MaterialTheme.typography.bodyMedium.copy(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,

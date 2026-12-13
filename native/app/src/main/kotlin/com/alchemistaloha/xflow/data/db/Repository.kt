@@ -7,6 +7,7 @@ import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.alchemistaloha.xflow.AppGraph
+import com.alchemistaloha.xflow.core.account.AccountLogic
 import com.alchemistaloha.xflow.core.db.BookmarkFields
 import com.alchemistaloha.xflow.core.db.RepositorySql
 import com.alchemistaloha.xflow.core.db.tableAccounts
@@ -114,16 +115,62 @@ object Repository {
     }
 
     // ---- accounts ----------------------------------------------------------
+    // The accounts table is Flutter's (schema v10, untouched). Which account
+    // is active is kept in preferences by AccountStore; subscription
+    // ownership lives in auxiliary tables below, also outside the v10 schema.
 
-    suspend fun insertAccount(account: Account) = io {
-        val values = ContentValues().apply {
-            put("id", account.id)
-            put("screen_name", account.screenName)
-            put("rest_id", account.restId)
-            put("auth_header", account.authHeader)
+    private const val tableAccountSubscriptions = "account_subscriptions"
+    private const val tableAccountSync = "account_subscription_sync"
+
+    @Volatile private var accountTablesReady = false
+
+    private fun accountTables(db: SQLiteDatabase): Boolean {
+        if (accountTablesReady) return true
+        return try {
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS $tableAccountSubscriptions (" +
+                    "account_key TEXT NOT NULL, subscription_id TEXT NOT NULL, " +
+                    "updated_at INTEGER NOT NULL, PRIMARY KEY (account_key, subscription_id))",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_account_subscriptions_sub " +
+                    "ON $tableAccountSubscriptions (subscription_id)",
+            )
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS $tableAccountSync (" +
+                    "account_key TEXT PRIMARY KEY, last_synced_at INTEGER, " +
+                    "last_attempt_at INTEGER, last_error TEXT)",
+            )
+            accountTablesReady = true
+            true
+        } catch (e: Exception) {
+            AppLogger.log("XFLOW: Could not create account tables: $e")
+            false
         }
-        database.insertWithOnConflict(tableAccounts, null, values, SQLiteDatabase.CONFLICT_REPLACE)
-        Unit
+    }
+
+    /** Stores [account], replacing any row for the same rest id or handle. Returns the stored row. */
+    suspend fun insertAccount(account: Account): Account = io {
+        val db = database
+        val normalized = AccountLogic.mergeLogin(emptyList(), account).second
+        db.inTransaction {
+            if (normalized.restId.isNotBlank()) {
+                db.delete(tableAccounts, "rest_id = ?", arrayOf(normalized.restId))
+            }
+            db.delete(
+                tableAccounts,
+                "LOWER(REPLACE(screen_name, '@', '')) = ?",
+                arrayOf(AccountLogic.normalizeHandle(normalized.screenName)),
+            )
+            val values = ContentValues().apply {
+                put("id", normalized.id)
+                put("screen_name", normalized.screenName)
+                put("rest_id", normalized.restId)
+                put("auth_header", normalized.authHeader)
+            }
+            db.insertWithOnConflict(tableAccounts, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+        normalized
     }
 
     suspend fun getAccounts(): List<Account> = io {
@@ -143,13 +190,51 @@ object Repository {
         }
     }
 
-    /** Removes every stored account (what Dart `TwitterAccount.logout` did with `db.delete(tableAccounts)`). */
+    /**
+     * Removes one account and its subscription ownership mapping. The
+     * subscription rows themselves stay: another account may follow the
+     * same people, and the rows are shared.
+     */
+    suspend fun deleteAccount(account: Account) = io {
+        val db = database
+        db.inTransaction {
+            if (account.restId.isNotBlank()) {
+                db.delete(tableAccounts, "rest_id = ?", arrayOf(account.restId))
+            }
+            db.delete(
+                tableAccounts,
+                "LOWER(REPLACE(screen_name, '@', '')) = ?",
+                arrayOf(AccountLogic.normalizeHandle(account.screenName)),
+            )
+            if (account.id.isNotBlank()) {
+                db.delete(tableAccounts, "id = ?", arrayOf(account.id))
+            }
+            if (accountTables(db)) {
+                val owner = AccountLogic.ownerKey(account)
+                db.delete(tableAccountSubscriptions, "account_key = ?", arrayOf(owner))
+                db.delete(tableAccountSync, "account_key = ?", arrayOf(owner))
+            }
+        }
+        Unit
+    }
+
+    /** Removes every stored account. Not used by the UI any more; kept for completeness. */
     suspend fun deleteAllAccounts() = io {
-        database.delete(tableAccounts, null, null)
+        val db = database
+        db.inTransaction {
+            db.delete(tableAccounts, null, null)
+            if (accountTables(db)) {
+                db.delete(tableAccountSubscriptions, null, null)
+                db.delete(tableAccountSync, null, null)
+            }
+        }
         Unit
     }
 
     // ---- subscriptions -----------------------------------------------------
+    // Rows in the Flutter subscriptions table are shared; who follows whom
+    // is the account_subscriptions mapping. Rows with no mapping are legacy
+    // (pre-ownership) or imported while logged out.
 
     private fun Subscription.toValues() = ContentValues().apply {
         put("id", id)
@@ -161,6 +246,22 @@ object Repository {
         put("following_count", followingCount)
     }
 
+    private fun Cursor.readSubscription(): Subscription = Subscription(
+        id = string("id") ?: "",
+        screenName = string("screen_name") ?: "",
+        name = string("name") ?: "",
+        profileImageUrl = string("profile_image_url"),
+        description = string("description"),
+        followersCount = intOrNull("followers_count"),
+        followingCount = intOrNull("following_count"),
+    )
+
+    private fun upsertSubscriptions(db: SQLiteDatabase, subs: List<Subscription>) {
+        for (sub in subs) {
+            db.insertWithOnConflict(tableSubscriptions, null, sub.toValues(), SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
     suspend fun insertSubscription(sub: Subscription) = io {
         database.insertWithOnConflict(tableSubscriptions, null, sub.toValues(), SQLiteDatabase.CONFLICT_REPLACE)
         Unit
@@ -168,50 +269,219 @@ object Repository {
 
     suspend fun insertSubscriptions(subs: List<Subscription>) = io {
         val db = database
-        db.inTransaction {
-            for (sub in subs) {
-                db.insertWithOnConflict(tableSubscriptions, null, sub.toValues(), SQLiteDatabase.CONFLICT_REPLACE)
-            }
-        }
+        db.inTransaction { upsertSubscriptions(db, subs) }
     }
 
+    /** Every subscription row, whoever owns it. Prefer [getSubscriptionsForAccount]. */
     suspend fun getSubscriptions(): List<Subscription> = io {
         database.query(tableSubscriptions, null, null, null, null, null, null).use { c ->
             val out = ArrayList<Subscription>(c.count)
-            while (c.moveToNext()) {
-                out.add(
-                    Subscription(
-                        id = c.string("id") ?: "",
-                        screenName = c.string("screen_name") ?: "",
-                        name = c.string("name") ?: "",
-                        profileImageUrl = c.string("profile_image_url"),
-                        description = c.string("description"),
-                        followersCount = c.intOrNull("followers_count"),
-                        followingCount = c.intOrNull("following_count"),
-                    )
-                )
-            }
+            while (c.moveToNext()) out.add(c.readSubscription())
             out
         }
     }
 
-    suspend fun clearSubscriptions() = io {
-        database.delete(tableSubscriptions, null, null)
-        Unit
-    }
-
-    /** Removes one subscription by its row id. (Not in the Dart Repository; the subscriptions store asks for it.) */
-    suspend fun deleteSubscription(id: String) = io {
-        database.delete(tableSubscriptions, "id = ?", arrayOf(id))
-        Unit
+    /** The subscriptions owned by [ownerKey] (see AccountLogic.ownerKey). */
+    suspend fun getSubscriptionsForAccount(ownerKey: String): List<Subscription> = io {
+        val db = database
+        if (!accountTables(db)) return@io emptyList()
+        db.rawQuery(
+            "SELECT s.* FROM $tableSubscriptions s " +
+                "INNER JOIN $tableAccountSubscriptions m ON m.subscription_id = s.id " +
+                "WHERE m.account_key = ?",
+            arrayOf(ownerKey),
+        ).use { c ->
+            val out = ArrayList<Subscription>(c.count)
+            while (c.moveToNext()) out.add(c.readSubscription())
+            out
+        }
     }
 
     /**
-     * Removes the subscription(s) with this screen name, ignoring case: the
-     * statement the Dart subscription list ran directly on the database.
+     * Gives unowned legacy subscriptions to [account] when no ownership
+     * mapping exists yet, so upgrading does not lose the old list. No-op
+     * once any account has its own list.
      */
+    suspend fun assignLegacySubscriptions(account: Account) = io {
+        val db = database
+        if (!accountTables(db)) return@io
+        val mappings = db.rawQuery("SELECT COUNT(*) FROM $tableAccountSubscriptions", null).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+        if (mappings > 0) return@io
+        val legacyIds = db.query(tableSubscriptions, arrayOf("id"), null, null, null, null, null).use { c ->
+            val out = ArrayList<String>()
+            while (c.moveToNext()) c.string("id")?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+            out
+        }
+        if (legacyIds.isEmpty()) return@io
+        val owner = AccountLogic.ownerKey(account)
+        val now = System.currentTimeMillis()
+        db.inTransaction {
+            for (id in legacyIds) {
+                val values = ContentValues().apply {
+                    put("account_key", owner)
+                    put("subscription_id", id)
+                    put("updated_at", now)
+                }
+                db.insertWithOnConflict(
+                    tableAccountSubscriptions, null, values, SQLiteDatabase.CONFLICT_IGNORE,
+                )
+            }
+        }
+        AppLogger.log("XFLOW: Assigned ${legacyIds.size} legacy subscriptions to the first account")
+    }
+
+    /** Replaces [ownerKey]'s following list with [subs]; other accounts are untouched. */
+    suspend fun replaceSubscriptionsForAccount(ownerKey: String, subs: List<Subscription>) = io {
+        val db = database
+        val deduped = AccountLogic.dedupeSubscriptions(subs)
+        db.inTransaction {
+            upsertSubscriptions(db, deduped)
+            if (accountTables(db)) {
+                db.delete(tableAccountSubscriptions, "account_key = ?", arrayOf(ownerKey))
+                val now = System.currentTimeMillis()
+                for (sub in deduped) {
+                    if (sub.id.isBlank()) continue
+                    val values = ContentValues().apply {
+                        put("account_key", ownerKey)
+                        put("subscription_id", sub.id)
+                        put("updated_at", now)
+                    }
+                    db.insertWithOnConflict(
+                        tableAccountSubscriptions, null, values, SQLiteDatabase.CONFLICT_IGNORE,
+                    )
+                }
+            }
+        }
+        Unit
+    }
+
+    /** Adds [subs] to [ownerKey]'s list without removing what is already there (imports). */
+    suspend fun addSubscriptionsForAccount(ownerKey: String, subs: List<Subscription>) = io {
+        val db = database
+        val deduped = AccountLogic.dedupeSubscriptions(subs)
+        db.inTransaction {
+            upsertSubscriptions(db, deduped)
+            if (accountTables(db)) {
+                val now = System.currentTimeMillis()
+                for (sub in deduped) {
+                    if (sub.id.isBlank()) continue
+                    val values = ContentValues().apply {
+                        put("account_key", ownerKey)
+                        put("subscription_id", sub.id)
+                        put("updated_at", now)
+                    }
+                    db.insertWithOnConflict(
+                        tableAccountSubscriptions, null, values, SQLiteDatabase.CONFLICT_IGNORE,
+                    )
+                }
+            }
+        }
+        Unit
+    }
+
+    /** Follows [sub] for [ownerKey] only. */
+    suspend fun addSubscriptionForAccount(ownerKey: String, sub: Subscription) =
+        addSubscriptionsForAccount(ownerKey, listOf(sub))
+
+    /** Unfollows [screenName] for [ownerKey] only; the shared row stays. */
+    suspend fun removeSubscriptionForAccount(ownerKey: String, screenName: String) = io {
+        val db = database
+        if (!accountTables(db)) return@io
+        db.execSQL(
+            "DELETE FROM $tableAccountSubscriptions WHERE account_key = ? AND subscription_id IN " +
+                "(SELECT id FROM $tableSubscriptions WHERE LOWER(REPLACE(screen_name, '@', '')) = ?)",
+            arrayOf(ownerKey, AccountLogic.normalizeHandle(screenName)),
+        )
+        Unit
+    }
+
+    /** Clears [ownerKey]'s list only. Shared rows and other accounts stay. */
+    suspend fun clearSubscriptionsForAccount(ownerKey: String) = io {
+        val db = database
+        if (accountTables(db)) {
+            db.delete(tableAccountSubscriptions, "account_key = ?", arrayOf(ownerKey))
+        }
+        Unit
+    }
+
+    /** Following-sync bookkeeping for one account: last success / attempt / error. */
+    data class SubscriptionSyncState(
+        val lastSyncedAtMillis: Long? = null,
+        val lastAttemptAtMillis: Long? = null,
+        val lastError: String? = null,
+    )
+
+    suspend fun getSubscriptionSyncState(ownerKey: String): SubscriptionSyncState = io {
+        val db = database
+        if (!accountTables(db)) return@io SubscriptionSyncState()
+        db.query(
+            tableAccountSync, null, "account_key = ?", arrayOf(ownerKey), null, null, null,
+        ).use { c ->
+            if (!c.moveToFirst()) {
+                SubscriptionSyncState()
+            } else {
+                SubscriptionSyncState(
+                    lastSyncedAtMillis = c.longOrNull("last_synced_at"),
+                    lastAttemptAtMillis = c.longOrNull("last_attempt_at"),
+                    lastError = c.string("last_error"),
+                )
+            }
+        }
+    }
+
+    suspend fun putSubscriptionSyncState(ownerKey: String, state: SubscriptionSyncState) = io {
+        val db = database
+        if (!accountTables(db)) return@io
+        val values = ContentValues().apply {
+            put("account_key", ownerKey)
+            put("last_synced_at", state.lastSyncedAtMillis)
+            put("last_attempt_at", state.lastAttemptAtMillis)
+            put("last_error", state.lastError)
+        }
+        db.insertWithOnConflict(tableAccountSync, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        Unit
+    }
+
+    suspend fun clearSubscriptions() = io {
+        val db = database
+        db.inTransaction {
+            db.delete(tableSubscriptions, null, null)
+            if (accountTables(db)) db.delete(tableAccountSubscriptions, null, null)
+        }
+        Unit
+    }
+
+    /** Removes one subscription row by id, and every ownership mapping of it. */
+    suspend fun deleteSubscription(id: String) = io {
+        val db = database
+        db.inTransaction {
+            db.delete(tableSubscriptions, "id = ?", arrayOf(id))
+            if (accountTables(db)) {
+                db.delete(tableAccountSubscriptions, "subscription_id = ?", arrayOf(id))
+            }
+        }
+        Unit
+    }
+
+    /** Removes subscription rows with this screen name, and their mappings. */
     suspend fun deleteSubscriptionByScreenName(screenName: String) = io {
-        database.delete(tableSubscriptions, "LOWER(screen_name) = ?", arrayOf(screenName.lowercase()))
+        val db = database
+        db.inTransaction {
+            if (accountTables(db)) {
+                db.execSQL(
+                    "DELETE FROM $tableAccountSubscriptions WHERE subscription_id IN " +
+                        "(SELECT id FROM $tableSubscriptions WHERE LOWER(REPLACE(screen_name, '@', '')) = ?)",
+                    arrayOf(AccountLogic.normalizeHandle(screenName)),
+                )
+            }
+            db.delete(
+                tableSubscriptions,
+                "LOWER(REPLACE(screen_name, '@', '')) = ?",
+                arrayOf(AccountLogic.normalizeHandle(screenName)),
+            )
+        }
         Unit
     }
 
@@ -275,6 +545,9 @@ object Repository {
     /** Keeps the extras of a post that was looked up on its own (it may not be in the cache). */
     suspend fun saveTweetExtras(tweet: Tweet) = io { saveExtras(database, listOf(tweet)) }
 
+    /** Keeps only lang/HLS extras, without putting the posts in the subscription media cache. */
+    suspend fun saveTweetExtras(tweets: List<Tweet>) = io { saveExtras(database, tweets) }
+
     // ---- cached media ------------------------------------------------------
 
     suspend fun insertCachedMedia(tweets: List<Tweet>) = io {
@@ -324,45 +597,62 @@ object Repository {
         unplayedCachedMedia(limit, filters)
     }
 
-    private fun unplayedCachedMedia(limit: Int, filters: Set<MediaFilter>?): List<Tweet> {
-        // Use a subquery to exclude any tweets whose media_key has been played elsewhere
-        val results = queryTweets(
+    private fun unplayedCachedMedia(
+        limit: Int,
+        filters: Set<MediaFilter>?,
+        allowedHandles: Set<String>? = null,
+    ): List<Tweet> {
+        // Use a subquery to exclude any tweets whose media_key has been played elsewhere.
+        // With an author allow-list (the active account's following) read a
+        // wider window, then keep only those authors: another account's
+        // cached posts must not leak into this account's Subs feed.
+        val fetchLimit = if (allowedHandles == null) limit * 2 else maxOf(limit * 20, 1000)
+        val queried = queryTweets(
             where = RepositorySql.unplayedWhereClause(filters),
             whereArgs = emptyArray(),
             orderBy = RepositorySql.ORDER_BY_SUGGESTED,
-            limit = limit * 2,
+            limit = fetchLimit,
         )
+        val results = filterByHandles(queried, allowedHandles)
         if (results.isEmpty()) return emptyList()
 
-        // Mark these as suggested
-        markSuggested(results.map { it.id })
+        val taken = results.shuffled().take(limit)
+        markSuggested(taken.map { it.id })
+        return taken
+    }
 
-        return results.shuffled().take(limit)
+    private fun filterByHandles(tweets: List<Tweet>, allowedHandles: Set<String>?): List<Tweet> {
+        if (allowedHandles == null) return tweets
+        if (allowedHandles.isEmpty()) return emptyList()
+        return tweets.filter { AccountLogic.normalizeHandle(it.userHandle) in allowedHandles }
     }
 
     suspend fun getCachedMediaCandidates(
         limit: Int,
         avoidWatchedContent: Boolean,
         filters: Set<MediaFilter>? = null,
+        allowedHandles: Set<String>? = null,
     ): List<Tweet> = io {
         if (avoidWatchedContent) {
-            return@io unplayedCachedMedia(limit, filters)
+            return@io unplayedCachedMedia(limit, filters, allowedHandles)
         }
 
         val whereClause = RepositorySql.candidatesWhereClause(filters)
-        val results = queryTweets(
+        val fetchLimit = if (allowedHandles == null) limit * 2 else maxOf(limit * 20, 1000)
+        val queried = queryTweets(
             where = whereClause,
             whereArgs = if (whereClause != null) emptyArray() else null,
             orderBy = RepositorySql.ORDER_BY_SUGGESTED,
-            limit = limit * 2, // Fetch more to allow for shuffling
+            limit = fetchLimit, // Fetch more to allow for shuffling / author filtering
         )
+        val results = filterByHandles(queried, allowedHandles)
 
+        val taken = results.shuffled().take(limit)
         // Mark these as suggested so they go to the back of the queue
-        if (results.isNotEmpty()) {
-            markSuggested(results.map { it.id })
+        if (taken.isNotEmpty()) {
+            markSuggested(taken.map { it.id })
         }
-
-        results.shuffled().take(limit)
+        taken
     }
 
     suspend fun markAsSuggested(ids: List<String>) = io { markSuggested(ids) }

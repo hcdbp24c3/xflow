@@ -16,7 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.PeopleOutline
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BugReport
@@ -30,6 +30,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +66,8 @@ fun SettingsScreen() {
     val metadataCount = remember { mutableIntStateOf(0) }
     val cacheSizeMB = remember { mutableDoubleStateOf(0.0) }
     val scope = rememberCoroutineScope()
+    val activeAccount by AccountStore.state.collectAsStateWithLifecycle()
+    val accountCount by AccountStore.accounts.collectAsStateWithLifecycle()
 
     val loadStats: suspend () -> Unit = remember {
         {
@@ -127,7 +131,7 @@ fun SettingsScreen() {
                 SettingsTile(
                     icon = Icons.Filled.PeopleOutline,
                     title = "Subscriptions",
-                    subtitle = "Import, export, or clear follow list",
+                    subtitle = "Synced from your account; import or clear",
                     onTap = { Navigator.push { SubscriptionSettingsPage() } },
                 )
                 SettingsTile(
@@ -151,18 +155,14 @@ fun SettingsScreen() {
                     onTap = { Navigator.push { DiagnosticSettingsPage() } },
                 )
                 SettingsTile(
-                    icon = Icons.AutoMirrored.Filled.Logout,
-                    title = "Logout",
-                    titleColor = AppColors.danger,
-                    onTap = {
-                        scope.launch {
-                            runLogged("logout") {
-                                AccountStore.logout()
-                                FeedStore.invalidate()
-                                Navigator.pop()
-                            }
-                        }
+                    icon = Icons.Filled.AccountCircle,
+                    title = "Accounts",
+                    subtitle = when {
+                        activeAccount == null -> "Not logged in"
+                        accountCount.size > 1 -> "@${activeAccount!!.screenName} · ${accountCount.size} accounts"
+                        else -> "@${activeAccount!!.screenName}"
                     },
+                    onTap = { Navigator.push { AccountsScreen() } },
                 )
             }
         }

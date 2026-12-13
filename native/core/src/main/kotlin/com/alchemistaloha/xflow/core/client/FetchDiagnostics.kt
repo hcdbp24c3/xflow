@@ -93,7 +93,7 @@ object FetchDiagnostics {
         ) {
             return FeedNotice(
                 "No subscriptions yet.",
-                "Import the accounts you follow (Subscriptions tab) or switch the feed source in Settings.",
+                "Your following list syncs from your account automatically. Tap Sync from account, or switch the feed source above.",
             )
         }
         if (outcome == null) {
@@ -110,7 +110,7 @@ object FetchDiagnostics {
             FetchIssue.notLoggedIn -> FeedNotice("No media found.", "You are not logged in to X.", needsLogin = true)
             FetchIssue.noSubscriptions -> FeedNotice(
                 "No subscriptions yet.",
-                "Import the accounts you follow (Subscriptions tab) or switch the feed source in Settings.",
+                "Your following list syncs from your account automatically. Tap Sync from account, or switch the feed source above.",
             )
             FetchIssue.rateLimited -> FeedNotice(
                 "X is rate limiting this account.",

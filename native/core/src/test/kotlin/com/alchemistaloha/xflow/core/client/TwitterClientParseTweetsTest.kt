@@ -150,4 +150,29 @@ class TwitterClientParseTweetsTest {
         assertEquals("Module tweet", result.tweets.first().text)
         assertEquals("@moduleuser", result.tweets.first().userHandle)
     }
+
+    @Test
+    fun homeTimelineReadsLaterInstructionsAndModuleItemsInOrder() {
+        fun post(id: String, following: Boolean) =
+            """{"entryId":"tweet-$id","content":{"__typename":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{"rest_id":"$id","legacy":{"full_text":"t$id"},"core":{"user_results":{"result":{"legacy":{"screen_name":"u$id","following":$following}}}}}}}}}"""
+        fun moduleItem(id: String, following: Boolean) =
+            """{"entryId":"module-tweet-$id","item":{"itemContent":{"tweet_results":{"result":{"rest_id":"$id","legacy":{"full_text":"t$id"},"core":{"user_results":{"result":{"legacy":{"screen_name":"u$id","following":$following}}}}}}}}}"""
+        val timeline = Json.parseToJsonElement(
+            """{"instructions":[
+                {"type":"TimelineAddEntries","entries":[${post("1", true)}]},
+                {"type":"TimelineAddToModule","moduleEntryId":"recs","moduleItems":[${moduleItem("2", false)}]},
+                {"type":"TimelineAddEntries","entries":[${post("3", false)},
+                    {"entryId":"cursor-bottom-9","content":{"value":"next"}}]}
+            ]}""",
+        ) as JsonObject
+
+        // The old reading stopped at the first instruction and lost the
+        // recommended (unfollowed) posts after it.
+        assertEquals(listOf("1"), TwitterParser.parseTweets(timeline).tweets.map { it.id })
+
+        val all = TwitterParser.parseTweets(timeline, allInstructions = true)
+        assertEquals(listOf("1", "2", "3"), all.tweets.map { it.id })
+        assertEquals(listOf(true, false, false), all.tweets.map { it.authorFollowing })
+        assertEquals("next", all.cursorBottom)
+    }
 }

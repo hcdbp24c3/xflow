@@ -8,6 +8,7 @@ import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ImportExport
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
@@ -20,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.alchemistaloha.xflow.core.discovery.FeedModePolicy
 import com.alchemistaloha.xflow.core.model.FeedSort
 import com.alchemistaloha.xflow.core.model.MediaFilter
 import com.alchemistaloha.xflow.core.model.VideoEndAction
@@ -27,7 +29,10 @@ import com.alchemistaloha.xflow.core.settings.SettingsFormat
 import com.alchemistaloha.xflow.data.db.Repository
 import com.alchemistaloha.xflow.data.feed.FeedStore
 import com.alchemistaloha.xflow.core.translate.TranslateLogic
+import com.alchemistaloha.xflow.core.account.AccountLogic
+import com.alchemistaloha.xflow.data.client.AccountStore
 import com.alchemistaloha.xflow.data.settings.SettingsStore
+import com.alchemistaloha.xflow.data.subscriptions.FollowingSync
 import com.alchemistaloha.xflow.data.settings.ViewerPrefs
 import com.alchemistaloha.xflow.data.subscriptions.SubscriptionListStore
 import com.alchemistaloha.xflow.player.MediaCache
@@ -52,7 +57,7 @@ fun PlaybackSettingsPage() {
             trailing = {
                 DropdownTrailing(
                     value = settings.fetchStrategy,
-                    items = FeedSort.entries,
+                    items = FeedModePolicy.quickSwitchOrder,
                     label = { SettingsFormat.feedSortLabel(it) },
                     onChanged = { notifier.updateDiscoveryParam(fetchStrategy = it) },
                 )
@@ -330,27 +335,46 @@ fun StorageSettingsPage(
 fun SubscriptionSettingsPage() {
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
+    val account by AccountStore.state.collectAsStateWithLifecycle()
+    val sync by FollowingSync.state.collectAsStateWithLifecycle()
 
     SettingsPage("Subscriptions", snackbarHostState = snackbar) {
         ListRow(
+            leading = Icons.Filled.Sync,
+            title = "Sync following from account",
+            subtitle = when {
+                account == null -> "Log in first"
+                sync.syncing -> "Syncing…"
+                sync.error != null -> sync.error
+                sync.message != null -> sync.message
+                else -> "Automatic for @${account!!.screenName}; tap to sync now"
+            },
+            onTap = if (account == null || sync.syncing) null else {
+                { FollowingSync.syncNow() }
+            },
+        )
+        ListRow(
             leading = Icons.Filled.ImportExport,
-            title = "Import Subscriptions",
-            subtitle = "Sync follows from an existing X account",
+            title = "Import from another account",
+            subtitle = "Optional: also add who another username follows",
             onTap = { Navigator.push { SubscriptionImportScreen() } },
         )
         ListRow(
             leading = Icons.Filled.DeleteSweep,
             tint = AppColors.warning,
-            title = "Clear All Subscriptions",
-            onTap = {
-                scope.launch {
-                    runLogged("clear subscriptions") {
-                        Repository.clearSubscriptions()
-                        FeedStore.invalidate()
-                        // Not in the Dart screen: also drop the cached follow list so the
-                        // Subscriptions tab does not keep showing the cleared accounts.
-                        SubscriptionListStore.invalidate()
-                        snackbar.showSnackbar("Cleared")
+            title = "Clear this account's subscriptions",
+            subtitle = "Other accounts keep theirs; the next sync refills this list",
+            onTap = if (account == null) null else {
+                {
+                    scope.launch {
+                        runLogged("clear subscriptions") {
+                            Repository.clearSubscriptionsForAccount(
+                                AccountLogic.ownerKey(account!!),
+                            )
+                            FeedStore.invalidate()
+                            SubscriptionListStore.invalidate()
+                            snackbar.showSnackbar("Cleared")
+                        }
                     }
                 }
             },

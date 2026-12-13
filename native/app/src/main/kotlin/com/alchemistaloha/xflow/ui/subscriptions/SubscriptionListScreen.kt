@@ -58,7 +58,9 @@ import com.alchemistaloha.xflow.core.subscriptions.SubscriptionListState
 import com.alchemistaloha.xflow.core.subscriptions.SubscriptionSort
 import com.alchemistaloha.xflow.core.subscriptions.subscriptionSubtitle
 import com.alchemistaloha.xflow.data.client.AccountStore
+import com.alchemistaloha.xflow.data.subscriptions.FollowingSync
 import com.alchemistaloha.xflow.data.subscriptions.SubscriptionListStore
+import com.alchemistaloha.xflow.ui.settings.AccountsScreen
 import com.alchemistaloha.xflow.ui.auth.LoginScreen
 import com.alchemistaloha.xflow.ui.nav.NavigationStore
 import com.alchemistaloha.xflow.ui.nav.Navigator
@@ -83,6 +85,7 @@ import kotlinx.coroutines.launch
 fun SubscriptionListScreen(isStandalone: Boolean = true) {
     val state by SubscriptionListStore.state.collectAsStateWithLifecycle()
     val account by AccountStore.state.collectAsStateWithLifecycle()
+    val sync by FollowingSync.state.collectAsStateWithLifecycle()
 
     if (state.isLoading) {
         Box(Modifier.fillMaxSize().background(AppColors.background), contentAlignment = Alignment.Center) {
@@ -107,6 +110,48 @@ fun SubscriptionListScreen(isStandalone: Boolean = true) {
                 onSettings = { Navigator.push { SettingsScreen() } },
             )
         }
+        if (account != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "@${account!!.screenName}",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        color = AppColors.textPrimary, fontWeight = FontWeight.SemiBold,
+                    ),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(AppColors.surfaceHigh)
+                        .clickable { Navigator.push { AccountsScreen() } }
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    maxLines = 1,
+                )
+                HSpace(10.dp)
+                Text(
+                    when {
+                        sync.syncing -> "Syncing following…"
+                        sync.error != null -> sync.error!!
+                        else -> "${state.allSubscriptions.size} subscriptions · synced from your account"
+                    },
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = if (sync.error != null) AppColors.danger else AppColors.textSecondary,
+                    ),
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    "Sync",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        color = AppColors.accent, fontWeight = FontWeight.SemiBold,
+                    ),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(enabled = !sync.syncing) { FollowingSync.syncNow() }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
+        }
         SearchAndSort(state)
 
         if (subs.isEmpty()) {
@@ -121,6 +166,14 @@ fun SubscriptionListScreen(isStandalone: Boolean = true) {
                         VSpace(16.dp)
                         FilledTonalButton(onClick = { Navigator.push { LoginScreen() } }) {
                             Text("Login to X")
+                        }
+                    } else if (state.searchQuery.isEmpty()) {
+                        VSpace(16.dp)
+                        FilledTonalButton(
+                            onClick = { FollowingSync.syncNow() },
+                            enabled = !sync.syncing,
+                        ) {
+                            Text(if (sync.syncing) "Syncing…" else "Sync from account")
                         }
                     }
                 }
@@ -159,6 +212,7 @@ private fun TabTopBar(onRefresh: () -> Unit, onSettings: () -> Unit) {
         AppIconButton(
             icon = Icons.Filled.Refresh,
             onTap = onRefresh,
+            tooltip = "Sync following from account",
             modifier = Modifier.align(Alignment.CenterStart).padding(start = 4.dp),
         )
         Text(

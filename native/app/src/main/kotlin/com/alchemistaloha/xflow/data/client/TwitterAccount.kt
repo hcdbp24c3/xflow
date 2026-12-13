@@ -52,13 +52,9 @@ object TwitterAccount {
     val currentAccount: Account?
         get() = _currentAccount
 
+    /** Loads every stored account and activates the persisted one. */
     suspend fun init() {
-        val accounts = Repository.getAccounts()
-        if (accounts.isNotEmpty()) {
-            val account = accounts.first()
-            _currentAccount = account
-            AccountStore.onAccountLoaded(account)
-        }
+        AccountStore.restore()
     }
 
     fun hasAccountAvailable(): Boolean {
@@ -299,13 +295,13 @@ object TwitterAccount {
         return if (response.statusCode == 200) String(response.bodyBytes, Charsets.UTF_8) else null
     }
 
-    fun setCurrentAccount(account: Account) {
+    fun setCurrentAccount(account: Account?) {
         _currentAccount = account
     }
 
+    /** Removes the active account only; other stored accounts stay. */
     suspend fun logout() {
-        Repository.deleteAllAccounts()
-        _currentAccount = null
+        AccountStore.logout()
     }
 
     // --- OkHttp plumbing ---

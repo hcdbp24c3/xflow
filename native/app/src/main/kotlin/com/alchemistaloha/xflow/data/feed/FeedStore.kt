@@ -2,6 +2,7 @@ package com.alchemistaloha.xflow.data.feed
 
 import com.alchemistaloha.xflow.core.client.FetchDiagnostics
 import com.alchemistaloha.xflow.core.client.FetchOutcome
+import com.alchemistaloha.xflow.core.discovery.FeedModePolicy
 import com.alchemistaloha.xflow.core.discovery.FeedPipeline
 import com.alchemistaloha.xflow.core.feed.InteractionToggler
 import com.alchemistaloha.xflow.core.feed.TweetInteractions
@@ -15,6 +16,8 @@ import com.alchemistaloha.xflow.core.model.TweetResponse
 import com.alchemistaloha.xflow.core.util.AppLogger
 import com.alchemistaloha.xflow.AppGraph
 import com.alchemistaloha.xflow.data.RebuildingStore
+import com.alchemistaloha.xflow.core.account.AccountLogic
+import com.alchemistaloha.xflow.data.client.TwitterAccount
 import com.alchemistaloha.xflow.data.client.TwitterClient
 import com.alchemistaloha.xflow.data.db.Repository
 import com.alchemistaloha.xflow.data.settings.SettingsStore
@@ -43,6 +46,11 @@ object TweetOverridesStore {
 
     fun put(tweet: Tweet) {
         _state.value = _state.value + (tweet.id to tweet)
+    }
+
+    /** Like/retweet state belongs to the account that made it; drop it on a switch. */
+    fun clear() {
+        _state.value = emptyMap()
     }
 }
 
@@ -130,8 +138,27 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
     fun protectedHeadLength(viewIndex: Int, currentLength: Int, resetHead: Boolean): Int =
         FeedPipeline.protectedHeadLength(viewIndex, currentLength, resetHead)
 
+    /**
+     * Authors whose cached posts may enter a Subs feed: the active account's
+     * following. Null when logged out (no Subs feed then), empty when the
+     * account follows nobody yet, so another account's cache never leaks in.
+     */
+    private suspend fun activeFollowingHandles(): Set<String>? {
+        val account = TwitterAccount.currentAccount ?: return null
+        return Repository.getSubscriptionsForAccount(AccountLogic.ownerKey(account))
+            .map { AccountLogic.normalizeHandle(it.screenName) }
+            .toSet()
+    }
+
     override suspend fun build(settings: SettingsState): FeedState {
         AppLogger.log("XFLOW: Building FeedNotifier. fetchStrategy: FeedSort.${settings.fetchStrategy}")
+
+        // X's own timelines start empty and are filled only by X's answer.
+        // Seeding them from the subscription cache is what made For You show
+        // nothing but followed accounts.
+        if (FeedModePolicy.isXNative(settings.fetchStrategy)) {
+            return FeedState(tweets = emptyList(), cursorBottom = null, isRefreshing = true)
+        }
 
         try {
             // Stage 1: Immediate local candidate retrieval
@@ -139,6 +166,7 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
                 settings.loadBatchSize * settings.dbCandidateMultiplier,
                 avoidWatchedContent = settings.avoidWatchedContent,
                 filters = settings.filters,
+                allowedHandles = activeFollowingHandles() ?: emptySet(),
             )
             val localTagged = localPool.map { it.copy(source = "Cache") }
             AppLogger.log("XFLOW: Cold start: Retrieved ${localPool.size} local candidates")
@@ -187,9 +215,58 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
         refreshInBackground(resetHead = true)
     }
 
+    /** One page for the current mode. X-native modes ask X; Subs modes search subscriptions. */
+    private suspend fun fetchForMode(
+        settings: SettingsState,
+        cursor: String?,
+        subsLoadBatchSize: Int,
+    ): TweetResponse {
+        val client = twitterClient
+        return when (settings.fetchStrategy) {
+            FeedSort.videomixer -> client.fetchVideoMixer(
+                cursor = cursor,
+                count = settings.timelineBatchSize,
+                filters = settings.filters,
+            )
+            FeedSort.algorithmic -> client.fetchAlgorithmicTimeline(
+                cursor = cursor,
+                count = settings.timelineBatchSize,
+                filters = settings.filters,
+            )
+            FeedSort.chronological -> client.fetchChronologicalTimeline(
+                cursor = cursor,
+                count = settings.timelineBatchSize,
+                filters = settings.filters,
+            )
+            else -> client.fetchSubscribedMedia(
+                cursor = cursor,
+                sort = settings.fetchStrategy,
+                filters = settings.filters,
+                subBatchSize = settings.syncBatchSize,
+                loadBatchSize = subsLoadBatchSize,
+                cooldownMinutes = settings.cooldownDuration,
+                strictSubscriptionsOnly = settings.strictSubscriptionsOnly,
+                includeNativeRetweets = settings.includeNativeRetweets,
+                useChunkedSubscriptions = settings.useChunkedSubscriptions,
+                minFaves = settings.minFavesFilter,
+                maxQueryLength = settings.maxQueryLength,
+                timeoutSeconds = settings.apiTimeoutSeconds,
+            )
+        }
+    }
+
+    /** Short counts-only log for an X timeline page; no handles, no subscription list. */
+    private fun logXNative(mode: FeedSort, stage: String, fresh: List<Tweet>, shown: List<Tweet>) {
+        val d = FeedModePolicy.diagnostics(fresh, shown)
+        AppLogger.log(
+            "XFLOW: X timeline mode=${mode.name} stage=$stage fresh=${d.fresh} shown=${d.shown} " +
+                "authors=${d.uniqueAuthors} followedAuthors=${d.followedAuthors} " +
+                "unfollowedAuthors=${d.unfollowedAuthors} unknownFollowAuthors=${d.unknownFollowAuthors}",
+        )
+    }
+
     private suspend fun refreshInBackground(resetHead: Boolean = false) {
         val gen = generation
-        val client = twitterClient
         val settings = SettingsStore.state.value
 
         AppLogger.log(
@@ -199,40 +276,51 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
 
         try {
             // 1. Fetch from API
-            val freshResponse: TweetResponse = if (settings.fetchStrategy == FeedSort.videomixer) {
-                client.fetchVideoMixer(
-                    count = settings.timelineBatchSize,
-                    filters = settings.filters,
-                )
-            } else if (settings.fetchStrategy == FeedSort.algorithmic) {
-                client.fetchAlgorithmicTimeline(
-                    count = settings.timelineBatchSize,
-                    filters = settings.filters,
-                )
-            } else if (settings.fetchStrategy == FeedSort.chronological) {
-                client.fetchChronologicalTimeline(
-                    count = settings.timelineBatchSize,
-                    filters = settings.filters,
-                )
-            } else {
-                client.fetchSubscribedMedia(
-                    sort = settings.fetchStrategy,
-                    filters = settings.filters,
-                    subBatchSize = settings.syncBatchSize,
-                    loadBatchSize = settings.initialSyncCount,
-                    cooldownMinutes = settings.cooldownDuration,
-                    strictSubscriptionsOnly = settings.strictSubscriptionsOnly,
-                    includeNativeRetweets = settings.includeNativeRetweets,
-                    useChunkedSubscriptions = settings.useChunkedSubscriptions,
-                    minFaves = settings.minFavesFilter,
-                )
-            }
+            val freshResponse = fetchForMode(
+                settings = settings,
+                cursor = null,
+                subsLoadBatchSize = settings.initialSyncCount,
+            )
 
             mutableLastOutcome.value = freshResponse.outcome
             val freshPool = freshResponse.tweets
             val freshTagged = freshPool.map { it.copy(source = "API") }
 
             AppLogger.log("XFLOW: Background refresh returned ${freshPool.size} fresh tweets")
+
+            if (FeedModePolicy.isXNative(settings.fetchStrategy)) {
+                // X's timeline as X ordered it: no subscription cache, no
+                // discovery shuffle/boost/saturation, no local filters beyond
+                // the media filters already applied by the client. Only the
+                // lang/HLS extras are kept; the posts do not enter the
+                // subscription cache, so they cannot leak into Subs modes.
+                if (freshPool.isNotEmpty()) Repository.saveTweetExtras(freshPool)
+                if (!isCurrent(gen)) return
+                val current = value ?: return
+                val shown = if (freshPool.isEmpty() && !resetHead && current.tweets.isNotEmpty()) {
+                    current.tweets
+                } else {
+                    FeedModePolicy.mergeXNativeRefresh(
+                        current = current.tweets,
+                        fresh = freshPool.map { it.copy(source = "X") },
+                        protectedIndex = protectedHeadLength(
+                            viewIndex = viewIndex,
+                            currentLength = current.tweets.size,
+                            resetHead = resetHead,
+                        ),
+                        resetHead = resetHead,
+                    )
+                }
+                mutableState.value = Async.Data(
+                    current.copyWith(
+                        tweets = shown,
+                        cursorBottom = freshResponse.cursorBottom,
+                        isRefreshing = false,
+                    )
+                )
+                logXNative(settings.fetchStrategy, "refresh", freshPool, shown)
+                return
+            }
 
             if (freshPool.isNotEmpty()) {
                 Repository.insertCachedMedia(freshPool)
@@ -243,6 +331,7 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
                 settings.loadBatchSize * settings.dbCandidateMultiplier,
                 avoidWatchedContent = settings.avoidWatchedContent,
                 filters = settings.filters,
+                allowedHandles = activeFollowingHandles() ?: emptySet(),
             )
             val localTagged = localPool.map { it.copy(source = "Cache") }
             AppLogger.log(
@@ -307,6 +396,11 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
 
         mutableState.value = Async.Data(currentState.copyWith(isLoadingMore = true))
 
+        if (FeedModePolicy.isXNative(settings.fetchStrategy)) {
+            fetchMoreXNative(gen, settings)
+            return@inBuild
+        }
+
         try {
             val startTweets = value!!.tweets
             val seenIds = startTweets.map { it.id }.toSet()
@@ -332,6 +426,7 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
                     settings.loadBatchSize * settings.dbCandidateMultiplier,
                     avoidWatchedContent = settings.avoidWatchedContent,
                     filters = settings.filters,
+                    allowedHandles = activeFollowingHandles() ?: emptySet(),
                 )
 
                 val localNew = FeedPipeline.filterUnseen(dbCandidates, seenIds, seenMedia)
@@ -342,44 +437,14 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
                 }
 
                 // 2. Hit the API
-                val client = twitterClient
                 if (currentCursor != null) seenCursors.add(currentCursor)
 
                 try {
-                    val response: TweetResponse = if (settings.fetchStrategy == FeedSort.videomixer) {
-                        client.fetchVideoMixer(
-                            cursor = currentCursor,
-                            count = settings.timelineBatchSize,
-                            filters = settings.filters,
-                        )
-                    } else if (settings.fetchStrategy == FeedSort.algorithmic) {
-                        client.fetchAlgorithmicTimeline(
-                            cursor = currentCursor,
-                            count = settings.timelineBatchSize,
-                            filters = settings.filters,
-                        )
-                    } else if (settings.fetchStrategy == FeedSort.chronological) {
-                        client.fetchChronologicalTimeline(
-                            cursor = currentCursor,
-                            count = settings.timelineBatchSize,
-                            filters = settings.filters,
-                        )
-                    } else {
-                        client.fetchSubscribedMedia(
-                            cursor = currentCursor,
-                            sort = settings.fetchStrategy,
-                            filters = settings.filters,
-                            subBatchSize = settings.syncBatchSize,
-                            loadBatchSize = settings.loadBatchSize,
-                            cooldownMinutes = settings.cooldownDuration,
-                            strictSubscriptionsOnly = settings.strictSubscriptionsOnly,
-                            includeNativeRetweets = settings.includeNativeRetweets,
-                            useChunkedSubscriptions = settings.useChunkedSubscriptions,
-                            minFaves = settings.minFavesFilter,
-                            maxQueryLength = settings.maxQueryLength,
-                            timeoutSeconds = settings.apiTimeoutSeconds,
-                        )
-                    }
+                    val response = fetchForMode(
+                        settings = settings,
+                        cursor = currentCursor,
+                        subsLoadBatchSize = settings.loadBatchSize,
+                    )
 
                     if (response.outcome != null) mutableLastOutcome.value = response.outcome
                     val freshUnique = FeedPipeline.filterUnseen(response.tweets, seenIds, seenMedia)
@@ -446,6 +511,64 @@ object FeedStore : RebuildingStore<FeedState>(watchesSettings = true) {
             AppLogger.log("Error fetching more: $e\n${e.stackTraceToString()}")
             if (isCurrent(gen)) value?.let { mutableState.value = Async.Data(it.copyWith(isLoadingMore = false)) }
         }
+    }
+
+    /**
+     * Next pages of an X timeline, following X's cursor only. No DB
+     * candidates, no shuffle/saturation/batch cap: pages are appended in
+     * X's order, dropping ids already shown. A stuck or missing cursor ends
+     * pagination instead of rotating back to the first page.
+     */
+    private suspend fun fetchMoreXNative(gen: Int, settings: SettingsState) {
+        val start = value ?: return
+        var cursor = start.cursorBottom
+        if (cursor == null) {
+            mutableState.value = Async.Data(start.copyWith(isLoadingMore = false))
+            return
+        }
+        val freshAll = ArrayList<Tweet>()
+        var combined = start.tweets
+        var added = 0
+        var attempts = 0
+        val maxAttempts = (settings.apiRetryLimit * 2).coerceAtLeast(1)
+        val seenCursors = HashSet<String>()
+        try {
+            while (added < settings.minNewTweetsThreshold && attempts < maxAttempts) {
+                val pageCursor = cursor ?: break
+                if (!seenCursors.add(pageCursor)) break
+                val response = fetchForMode(settings, pageCursor, settings.loadBatchSize)
+                attempts++
+                if (response.outcome != null) mutableLastOutcome.value = response.outcome
+                if (response.tweets.isNotEmpty()) Repository.saveTweetExtras(response.tweets)
+                freshAll.addAll(response.tweets.map { it.copy(source = "X") })
+                val (nextCombined, nextAdded) =
+                    FeedModePolicy.appendXNativePage(start.tweets, freshAll)
+                combined = nextCombined
+                added = nextAdded
+                if (!isCurrent(gen)) return
+                val nextCursor = response.cursorBottom
+                if (nextCursor == null || nextCursor == pageCursor || nextCursor in seenCursors) {
+                    cursor = null
+                    break
+                }
+                cursor = nextCursor
+                if (added < settings.minNewTweetsThreshold) delay(300)
+            }
+        } catch (e: CancellationException) {
+            if (isCurrent(gen)) value?.let { mutableState.value = Async.Data(it.copyWith(isLoadingMore = false)) }
+            throw e
+        } catch (e: Exception) {
+            AppLogger.log("XFLOW: X timeline fetchMore error: $e")
+            mutableLastOutcome.value = FetchDiagnostics.forException("Feed fetchMore", e)
+        }
+        if (!isCurrent(gen)) return
+        val latest = value ?: return
+        // Append onto the latest list so a like/retweet made while paging is kept.
+        val shown = FeedModePolicy.appendXNativePage(latest.tweets, freshAll).first
+        mutableState.value = Async.Data(
+            latest.copyWith(tweets = shown, cursorBottom = cursor, isLoadingMore = false),
+        )
+        logXNative(settings.fetchStrategy, "fetchMore", freshAll, shown)
     }
 
     /**

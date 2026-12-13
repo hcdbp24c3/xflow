@@ -24,6 +24,8 @@ data class Tweet(
     val lang: String? = null,
     /** HLS master playlist of the first video, where its subtitle tracks are listed. Null when unknown. */
     val hlsUrl: String? = null,
+    /** Whether the signed-in account follows the author, when X says so; null when unknown (e.g. from cache). */
+    val authorFollowing: Boolean? = null,
 ) {
     val userAvatarUrlHighRes: String?
         get() = userAvatarUrl?.replace("_normal", "")

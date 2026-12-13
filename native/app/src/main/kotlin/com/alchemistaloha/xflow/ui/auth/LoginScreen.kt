@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
@@ -38,7 +39,6 @@ import com.alchemistaloha.xflow.core.client.X_MOBILE_USER_AGENT
 import com.alchemistaloha.xflow.core.model.Account
 import com.alchemistaloha.xflow.core.util.AppLogger
 import com.alchemistaloha.xflow.data.client.AccountStore
-import com.alchemistaloha.xflow.data.db.Repository
 import com.alchemistaloha.xflow.player.MediaCache
 import com.alchemistaloha.xflow.ui.nav.Navigator
 import com.alchemistaloha.xflow.ui.theme.AppColors
@@ -122,7 +122,23 @@ fun LoginScreen(onResult: (Boolean) -> Unit = {}) {
                     }
                 }
             }
-            loadUrl(LOGIN_URL)
+        }
+    }
+
+    // One WebView cookie jar per app: clear the previous account's session
+    // before signing in, so adding an account cannot reuse or overwrite it.
+    // Stored headers of other accounts are untouched; cancelling restores
+    // the active account's cookies.
+    LaunchedEffect(Unit) {
+        AccountStore.prepareForLogin()
+        webView.loadUrl(LOGIN_URL)
+    }
+
+    fun cancel() {
+        scope.launch {
+            AccountStore.restoreActiveWebCookies()
+            Navigator.pop()
+            onResultNow(false)
         }
     }
 
@@ -137,18 +153,14 @@ fun LoginScreen(onResult: (Boolean) -> Unit = {}) {
         if (webView.canGoBack()) {
             webView.goBack()
         } else {
-            Navigator.pop()
-            onResultNow(false)
+            cancel()
         }
     }
 
     Column(Modifier.fillMaxSize().background(AppColors.background).navigationBarsPadding().imePadding()) {
         AppTopBar(
             title = "Login to X",
-            onBack = {
-                Navigator.pop()
-                onResultNow(false)
-            },
+            onBack = { cancel() },
         )
         Box(Modifier.fillMaxSize()) {
             AndroidView(factory = { webView }, modifier = Modifier.fillMaxSize())
@@ -179,12 +191,13 @@ private suspend fun finishLogin(screenName: String): Boolean {
         val restId = fetchRestId(screenName, authHeader)
 
         val account = Account(
-            id = ct0,
+            // Never the ct0 value: identity is the rest id, else the handle.
+            id = restId.ifBlank { screenName.lowercase() },
             screenName = screenName,
             restId = restId,
             authHeader = authHeader.toString(),
         )
-        Repository.insertAccount(account)
+        // Stores (deduped), activates, resets the feed and syncs following.
         AccountStore.login(account)
         true
     } catch (e: Exception) {

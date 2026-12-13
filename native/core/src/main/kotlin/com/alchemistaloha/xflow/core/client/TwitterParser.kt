@@ -94,6 +94,17 @@ object TwitterParser {
         throw JsonShapeException("type '${typeName(element)}' is not a subtype of type 'bool?'")
     }
 
+    /** A bool when the value really is one, else null (never throws). */
+    private fun JsonElement?.boolOrNull(): Boolean? {
+        val element = orNull() ?: return null
+        if (element !is JsonPrimitive || element.isString) return null
+        return when (element.content) {
+            "true" -> true
+            "false" -> false
+            else -> null
+        }
+    }
+
     /** Dart `List.from(value ?? [])`. */
     private fun JsonElement?.list(): List<JsonElement?> {
         val element = orNull() ?: return emptyList()
@@ -483,8 +494,13 @@ object TwitterParser {
         }
     }
 
-    /** Deep search for the 'instructions' array within the GraphQL response. */
-    fun parseAgnosticTimeline(response: JsonObject): TweetResponse {
+    /**
+     * Deep search for the 'instructions' array within the GraphQL response.
+     * [allInstructions] is for X's home timelines: recommendations can arrive
+     * in later instructions (including `TimelineAddToModule`) than the first
+     * entries, and stopping at the first one drops them.
+     */
+    fun parseAgnosticTimeline(response: JsonObject, allInstructions: Boolean = false): TweetResponse {
         fun findTimeline(obj: JsonElement?): JsonObject? {
             if (obj !is JsonObject) return null
             if (obj.containsKey("instructions")) return obj
@@ -503,7 +519,7 @@ object TwitterParser {
             )
             return TweetResponse(tweets = emptyList())
         }
-        return parseTweets(timeline)
+        return parseTweets(timeline, allInstructions = allInstructions)
     }
 
     /**
@@ -530,12 +546,19 @@ object TwitterParser {
             if (instruction !is JsonObject) continue
             val list = instruction.at("entries")
             val single = instruction.at("entry")
-            if (list == null && single == null) continue
-            if (list != null) entries.addAll(list.list()) else entries.add(single)
+            val moduleItems = if (allInstructions) instruction.at("moduleItems") else null
+            if (list == null && single == null && moduleItems == null) continue
+            if (list != null) entries.addAll(list.list())
+            if (single != null) entries.add(single)
+            if (moduleItems != null) entries.addAll(moduleItems.list())
             if (!allInstructions) break
         }
 
-        if (entries.isEmpty() && instructions.none { it is JsonObject && (it.at("entries") != null || it.at("entry") != null) }) {
+        if (entries.isEmpty() && instructions.none {
+                it is JsonObject &&
+                    (it.at("entries") != null || it.at("entry") != null || it.at("moduleItems") != null)
+            }
+        ) {
             val types = instructions.joinToString(", ", "(", ")") {
                 TwitterLogFormat.dartToString(it.at("type") ?: it.at("__typename"))
             }
@@ -562,20 +585,27 @@ object TwitterParser {
             }
 
             try {
-                val content = entry.at("content") ?: continue
-
-                if (content.at("entryType").isText("TimelineTimelineModule")) {
-                    val items = content.at("items").list()
-                    for (item in items) {
-                        val itemEntry = item.at("item")
-                        if (itemEntry != null) {
-                            parseTweetResult(itemEntry.asMap(), entryId, tweets, skipReplies, skipRetweets)
-                        }
+                val content = entry.at("content")
+                if (content == null) {
+                    // A TimelineAddToModule item: {entryId, item: {itemContent: …}}.
+                    val itemEntry = entry.at("item") ?: entry.at("itemContent")?.let { entry }
+                    if (itemEntry != null) {
+                        parseTweetResult(itemEntry.asMap(), entryId, tweets, skipReplies, skipRetweets)
                     }
                     continue
                 }
 
-                if (content.at("entryType").isText("TimelineTimelineItem")) {
+                val entryType = content.at("entryType") ?: content.at("__typename")
+                if (entryType.isText("TimelineTimelineModule")) {
+                    val items = content.at("items").list()
+                    for (item in items) {
+                        val itemEntry = (item as? JsonObject)?.let { it.at("item") ?: it } ?: continue
+                        parseTweetResult(itemEntry.asMap(), entryId, tweets, skipReplies, skipRetweets)
+                    }
+                    continue
+                }
+
+                if (entryType.isText("TimelineTimelineItem")) {
                     parseTweetResult(content.asMap(), entryId, tweets, skipReplies, skipRetweets)
                 }
             } catch (e: Exception) {
@@ -770,6 +800,9 @@ object TwitterParser {
                         .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt(),
                     lang = legacy.at("lang").string()?.takeIf { it.isNotBlank() },
                     hlsUrl = hlsUrl,
+                    authorFollowing = userResults.opt("legacy").opt("following").boolOrNull()
+                        ?: userResults.opt("relationship_perspectives").opt("following").boolOrNull()
+                        ?: userResults.opt("viewer_state").opt("following").boolOrNull(),
                 ),
             )
         } catch (e: Exception) {
