@@ -1,5 +1,25 @@
 package com.alchemistaloha.xflow.ui.feed
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.core.content.ContextCompat
+import com.alchemistaloha.xflow.AppGraph
+import com.alchemistaloha.xflow.core.download.DownloadLogic
+import com.alchemistaloha.xflow.data.download.MediaDownloader
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -75,7 +95,12 @@ import kotlinx.coroutines.delay
 @Composable
 internal fun shownText(tweet: Tweet): String {
     val state = TranslationStore[tweet.id]
-    return if (state is TranslationState.Ready && state.showing) state.text else tweet.text
+    return if (state is TranslationState.Ready && state.showing) {
+        // X's translator drops links; put back any it lost so they stay tappable.
+        TranslateLogic.preserveLinks(tweet.text, state.text)
+    } else {
+        tweet.text
+    }
 }
 
 /** True when [tweet] has a translation or can ask for one. */
@@ -208,8 +233,73 @@ internal fun FeedMoreSheet(
     onFullscreen: (() -> Unit)?,
     isFullscreen: Boolean,
     onDismiss: () -> Unit,
+    mediaIndex: Int = 0,
 ) {
-    val sheet = rememberDraggableSheetState(initialFraction = 0.46f, minFraction = 0.28f, maxFraction = 0.7f)
+    val sheet = rememberDraggableSheetState(initialFraction = 0.62f, minFraction = 0.32f, maxFraction = 0.88f)
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val activeDownloads by MediaDownloader.active.collectAsState()
+    val displayText = shownText(tweet)
+    val videoUrl = tweet.mediaUrls.firstOrNull { DownloadLogic.isVideoUrl(it) }
+    val imageUrls = tweet.mediaUrls.filter { DownloadLogic.isImageUrl(it) }
+    val currentImage = imageUrls.getOrNull(mediaIndex.coerceIn(0, (imageUrls.size - 1).coerceAtLeast(0)))
+    var pendingSave by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val action = pendingSave
+        pendingSave = null
+        if (granted) action?.invoke()
+        else Toast.makeText(context, "Storage permission is needed to save downloads", Toast.LENGTH_LONG).show()
+    }
+
+    fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+
+    fun withSavePermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            action()
+        } else {
+            pendingSave = action
+            permissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
+
+    fun startSave(key: String, label: String, block: suspend () -> String) {
+        if (MediaDownloader.isActive(key)) {
+            toast("Already downloading")
+            return
+        }
+        withSavePermission {
+            toast("Downloading $label…")
+            // App scope, not the sheet's: closing the sheet must not cancel the save.
+            AppGraph.scope.launch {
+                try {
+                    val path = block()
+                    Toast.makeText(context, "Saved to $path", Toast.LENGTH_LONG).show()
+                } catch (e: Exception) {
+                    if (e !is kotlinx.coroutines.CancellationException) {
+                        Toast.makeText(context, "Download failed", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadOne(url: String, video: Boolean, index: Int? = null) {
+        val original = if (video) url else DownloadLogic.originalImageUrl(url)
+        val ext = DownloadLogic.extensionOf(original, if (video) "mp4" else "jpg")
+        val name = DownloadLogic.fileName(tweet.userHandle, tweet.id, ext, index)
+        startSave("dl:${tweet.id}:$name", if (video) "video" else "image") {
+            MediaDownloader.download(
+                context, "dl:${tweet.id}:$name", original, name,
+                DownloadLogic.mimeType(ext), video,
+            )
+        }
+    }
+
     val prefs by ViewerPrefs.state.collectAsState()
     val settings by SettingsStore.state.collectAsState()
     LaunchedEffect(tweet.id) { SubtitleStore.load(tweet) }
@@ -310,8 +400,140 @@ internal fun FeedMoreSheet(
                     },
                 )
             }
+            SheetSection("Download")
+            if (videoUrl != null) {
+                val key = "dl:${tweet.id}:${DownloadLogic.fileName(tweet.userHandle, tweet.id, DownloadLogic.extensionOf(videoUrl, "mp4"))}"
+                SheetRow(
+                    icon = Icons.Rounded.Download,
+                    title = "Download video",
+                    subtitle = "Best MP4 · Movies/XFlow",
+                    enabled = key !in activeDownloads,
+                    onTap = { downloadOne(videoUrl, video = true) },
+                    trailing = if (key in activeDownloads) {
+                        { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) }
+                    } else null,
+                )
+            } else if (tweet.isVideo) {
+                SheetRow(
+                    icon = Icons.Rounded.Download,
+                    title = "Download video",
+                    subtitle = "This post is stream-only (no MP4)",
+                    enabled = false,
+                    onTap = {},
+                )
+            }
+            if (currentImage != null) {
+                SheetRow(
+                    icon = Icons.Rounded.Image,
+                    title = if (imageUrls.size > 1) "Download current image" else "Download image",
+                    subtitle = if (imageUrls.size > 1) {
+                        "Image ${mediaIndex.coerceIn(0, imageUrls.lastIndex) + 1} of ${imageUrls.size} · Pictures/XFlow"
+                    } else {
+                        "Original size · Pictures/XFlow"
+                    },
+                    onTap = {
+                        downloadOne(
+                            currentImage, video = false,
+                            index = if (imageUrls.size > 1) mediaIndex.coerceIn(0, imageUrls.lastIndex) + 1 else null,
+                        )
+                    },
+                )
+            }
+            if (imageUrls.size > 1) {
+                SheetRow(
+                    icon = Icons.Rounded.PhotoLibrary,
+                    title = "Download all images",
+                    subtitle = "${imageUrls.size} images · Pictures/XFlow",
+                    enabled = activeDownloads.none { it.startsWith("dl:${tweet.id}:") },
+                    onTap = {
+                        startSave("dl-all:${tweet.id}", "${imageUrls.size} images") {
+                            var saved = 0
+                            var lastPath = "Pictures/XFlow"
+                            for ((i, url) in imageUrls.withIndex()) {
+                                val original = DownloadLogic.originalImageUrl(url)
+                                val ext = DownloadLogic.extensionOf(original, "jpg")
+                                val name = DownloadLogic.fileName(tweet.userHandle, tweet.id, ext, i + 1)
+                                try {
+                                    lastPath = MediaDownloader.download(
+                                        context, "dl:${tweet.id}:$name", original, name,
+                                        DownloadLogic.mimeType(ext), video = false,
+                                    )
+                                    saved++
+                                } catch (e: Exception) {
+                                    if (e is kotlinx.coroutines.CancellationException) throw e
+                                }
+                            }
+                            if (saved == 0) throw IllegalStateException("No image saved")
+                            if (saved < imageUrls.size) "$lastPath ($saved/${imageUrls.size} saved)" else lastPath
+                        }
+                    },
+                    trailing = if ("dl-all:${tweet.id}" in activeDownloads) {
+                        { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) }
+                    } else null,
+                )
+            }
+            if (displayText.isNotBlank()) {
+                SheetRow(
+                    icon = Icons.Rounded.Image,
+                    title = "Save text as image",
+                    subtitle = "PNG card · Pictures/XFlow" +
+                        if (displayText != tweet.text) " · translated text" else "",
+                    enabled = "text:${tweet.id}" !in activeDownloads,
+                    onTap = {
+                        startSave("text:${tweet.id}", "text image") {
+                            MediaDownloader.saveTextCard(context, "text:${tweet.id}", tweet, displayText)
+                        }
+                    },
+                    trailing = if ("text:${tweet.id}" in activeDownloads) {
+                        { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) }
+                    } else null,
+                )
+            }
+            SheetSection("Copy")
+            if (displayText.isNotBlank()) {
+                SheetRow(
+                    icon = Icons.Rounded.ContentCopy,
+                    title = "Copy text",
+                    onTap = {
+                        clipboard.setText(AnnotatedString(displayText))
+                        toast("Text copied")
+                    },
+                )
+            }
+            SheetRow(
+                icon = Icons.Rounded.Link,
+                title = "Copy post link",
+                onTap = {
+                    clipboard.setText(AnnotatedString(DownloadLogic.postUrl(tweet.userHandle, tweet.id)))
+                    toast("Post link copied")
+                },
+            )
+            val mediaLink = videoUrl ?: currentImage
+            if (mediaLink != null) {
+                SheetRow(
+                    icon = Icons.Rounded.Link,
+                    title = "Copy media link",
+                    onTap = {
+                        clipboard.setText(AnnotatedString(mediaLink))
+                        toast("Media link copied")
+                    },
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun SheetSection(title: String) {
+    Text(
+        title.uppercase(),
+        style = TextStyle(
+            color = AppColors.textTertiary,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Bold,
+        ),
+        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 2.dp),
+    )
 }
 
 /** The switch at the end of a sheet row; the row takes the tap. */

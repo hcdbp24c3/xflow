@@ -86,7 +86,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import coil3.compose.AsyncImage
-import coil3.compose.SubcomposeAsyncImage
+import coil3.compose.rememberAsyncImagePainter
 import com.alchemistaloha.xflow.core.model.Tweet
 import com.alchemistaloha.xflow.core.model.VideoEndAction
 import com.alchemistaloha.xflow.core.player.BottomEdgeLayout
@@ -170,7 +170,7 @@ fun TiktokMediaContainer(
     modifier: Modifier = Modifier,
     autoFullscreen: Boolean = false,
     onPlaybackError: (() -> Unit)? = null,
-    overlay: (@Composable (onFullscreen: (() -> Unit)?, isFullscreen: Boolean) -> Unit)? = null,
+    overlay: (@Composable (onFullscreen: (() -> Unit)?, isFullscreen: Boolean, mediaIndex: Int) -> Unit)? = null,
 ) {
     val density = LocalDensity.current.density
     val view = LocalView.current
@@ -335,7 +335,7 @@ fun TiktokMediaContainer(
                 TextTweetCard(tweet)
             }
             LikeHearts(hearts)
-            overlay?.invoke(null, false)
+            overlay?.invoke(null, false, 0)
         }
         return
     }
@@ -349,13 +349,13 @@ fun TiktokMediaContainer(
                     if (tweet.mediaUrls.size == 1) {
                         FeedImage(tweet.mediaUrls.first())
                     } else {
-                        HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { index ->
+                        HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1) { index ->
                             FeedImage(tweet.mediaUrls[index])
                         }
                     }
                 }
                 LikeHearts(hearts)
-                overlay?.invoke(null, false)
+                overlay?.invoke(null, false, pagerState.currentPage)
             }
             // Position bar on the tab bar's edge, where the video seek bar is: drag it to slide
             // through the images, tap a segment to jump.
@@ -375,7 +375,7 @@ fun TiktokMediaContainer(
         Box(modifier.then(body)) {
             Thumbnail(tweet.thumbnailUrl)
             ThinSpinner(Modifier.align(Alignment.Center))
-            overlay?.invoke(null, false)
+            overlay?.invoke(null, false, 0)
         }
         return
     }
@@ -610,7 +610,7 @@ fun TiktokMediaContainer(
             )
         } else {
             // Caption and buttons, above the tap layer so their touches are their own.
-            overlay?.invoke({ toggleFullscreen() }, false)
+            overlay?.invoke({ toggleFullscreen() }, false, 0)
         }
       }
         // Seek bar: a line on the tab bar's edge with a thumb riding on it. Outside the body,
@@ -644,18 +644,25 @@ private fun Thumbnail(url: String?) {
 
 @Composable
 private fun FeedImage(url: String) {
-    SubcomposeAsyncImage(
-        model = url,
-        contentDescription = null,
-        contentScale = ContentScale.Fit,
-        modifier = Modifier.fillMaxSize(),
-        loading = { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { ThinSpinner() } },
-        error = {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Icon(Icons.Outlined.BrokenImage, null, tint = AppColors.textTertiary, modifier = Modifier.size(40.dp))
-            }
-        },
-    )
+    // Painter state instead of SubcomposeAsyncImage: no subcomposition per
+    // page while the vertical pager is moving.
+    val painter = rememberAsyncImagePainter(url)
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        androidx.compose.foundation.Image(
+            painter = painter,
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.fillMaxSize(),
+        )
+        when (painter.state) {
+            is coil3.compose.AsyncImagePainter.State.Loading -> ThinSpinner()
+            is coil3.compose.AsyncImagePainter.State.Error -> Icon(
+                Icons.Outlined.BrokenImage, null,
+                tint = AppColors.textTertiary, modifier = Modifier.size(40.dp),
+            )
+            else -> Unit
+        }
+    }
 }
 
 /** The video picture, letterboxed to the video's own shape (fit: contain). */

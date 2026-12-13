@@ -1,5 +1,9 @@
 package com.alchemistaloha.xflow.ui.feed
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.graphicsLayer
+
 import android.content.Context
 import android.content.Intent
 import androidx.compose.animation.core.Animatable
@@ -80,12 +84,21 @@ import com.alchemistaloha.xflow.ui.nav.NavigationStore
 import com.alchemistaloha.xflow.ui.theme.AppColors
 import com.alchemistaloha.xflow.ui.theme.PressableScale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 private val ActionColumnWidth = 56.dp
-internal val FeedTextShadow = Shadow(color = Color.Black.copy(alpha = 0.54f), offset = Offset(0f, 1f), blurRadius = 3f)
+
+/** One shared scrim brush: allocating a gradient per page per recomposition is waste. */
+private val CaptionScrim = Brush.verticalGradient(
+    0f to Color.Transparent,
+    0.5f to Color.Black.copy(alpha = 0.28f),
+    1f to Color.Black.copy(alpha = 0.62f),
+)
+internal val FeedTextShadow = Shadow(color = Color.Black.copy(alpha = 0.45f), offset = Offset(0f, 1f), blurRadius = 1.5f)
 
 // Lighter than the accent so links stay readable on top of video.
 private val LinkColor = Color(0xFF9CC2FF)
@@ -112,10 +125,15 @@ fun TweetTextOverlay(
     modifier: Modifier = Modifier,
     onFullscreen: (() -> Unit)? = null,
     isFullscreen: Boolean = false,
+    mediaIndex: Int = 0,
 ) {
     // Clear of the seek / image bar's touch strip above the tab bar.
     val bottomPadding = if (isFullscreen) 48.dp else (BottomEdgeLayout.CONTENT_CLEARANCE + 6f).dp
     val rightPadding = if (isFullscreen) 24.dp else 6.dp
+    // While scrubbing, caption and rail fade back (alpha only, no layout shift).
+    val chromeAlpha by animateFloatAsState(
+        if (ScrubbingState.active) 0.35f else 1f, tween(160), label = "scrubFade",
+    )
 
     Box(modifier.fillMaxSize()) {
         // Scrim behind the caption. It takes no touches, so tapping and double-tapping the
@@ -125,18 +143,13 @@ fun TweetTextOverlay(
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .height(260.dp)
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color.Transparent,
-                        0.5f to Color.Black.copy(alpha = 0.28f),
-                        1f to Color.Black.copy(alpha = 0.62f),
-                    ),
-                ),
+                .background(CaptionScrim),
         )
         // Caption (bottom left). The right inset keeps it clear of the action column.
         Column(
             Modifier
                 .align(Alignment.BottomStart)
+                .graphicsLayer { alpha = chromeAlpha }
                 .fillMaxWidth()
                 .padding(start = 16.dp, end = ActionColumnWidth + rightPadding + 8.dp, bottom = bottomPadding),
         ) {
@@ -150,25 +163,31 @@ fun TweetTextOverlay(
             if (!isFullscreen) TranslateLine(tweet)
         }
         // Action buttons (right side)
-        Box(Modifier.align(Alignment.BottomEnd).padding(end = rightPadding, bottom = bottomPadding - 6.dp)) {
-            ActionButtons(tweet, onFullscreen, isFullscreen)
+        Box(
+            Modifier
+                .align(Alignment.BottomEnd)
+                .graphicsLayer { alpha = chromeAlpha }
+                .padding(end = rightPadding, bottom = bottomPadding - 6.dp),
+        ) {
+            ActionButtons(tweet, onFullscreen, isFullscreen, mediaIndex)
         }
     }
 }
 
 @Composable
-private fun ActionButtons(original: Tweet, onFullscreen: (() -> Unit)?, isFullscreen: Boolean) {
+private fun ActionButtons(original: Tweet, onFullscreen: (() -> Unit)?, isFullscreen: Boolean, mediaIndex: Int = 0) {
     val context = LocalContext.current
     // Live tweet state so buttons update immediately after a toggle
     val tweet = rememberLiveTweet(original)
     // The saved state comes from the bookmark list: a tweet in a feed never has isBookmarked
     // set, so the icon would stay off after saving.
-    val bookmarks by BookmarkStore.state.collectAsState()
-    val isBookmarked = bookmarks.valueOrNull?.any { it.id == tweet.id } ?: tweet.isBookmarked
+    val isBookmarked by remember(tweet.id) {
+        BookmarkStore.state
+            .map { state -> state.valueOrNull?.any { it.id == tweet.id } ?: tweet.isBookmarked }
+            .distinctUntilChanged()
+    }.collectAsState(initial = tweet.isBookmarked)
     var showReplies by remember { mutableStateOf(false) }
     var showMore by remember { mutableStateOf(false) }
-    // Full screen, subtitles and auto next for a video, translation for a post in another language.
-    val hasMore = tweet.isVideo || canTranslate(original)
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         // A fullscreen video in landscape has no room for it above the buttons.
@@ -211,14 +230,12 @@ private fun ActionButtons(original: Tweet, onFullscreen: (() -> Unit)?, isFullsc
             label = "Chia sẻ",
             onTap = { shareTweet(context, tweet) },
         )
-        if (hasMore) {
-            Spacer(Modifier.height(14.dp))
-            ActionButton(
-                icon = Icons.Rounded.MoreHoriz,
-                label = "More",
-                onTap = { showMore = true },
-            )
-        }
+        Spacer(Modifier.height(14.dp))
+        ActionButton(
+            icon = Icons.Rounded.MoreHoriz,
+            label = "More",
+            onTap = { showMore = true },
+        )
     }
 
     if (showReplies) {
@@ -229,6 +246,7 @@ private fun ActionButtons(original: Tweet, onFullscreen: (() -> Unit)?, isFullsc
             tweet = original,
             onFullscreen = onFullscreen,
             isFullscreen = isFullscreen,
+            mediaIndex = mediaIndex,
             onDismiss = { showMore = false },
         )
     }
@@ -289,9 +307,12 @@ private val BadgeTouchSize = 40.dp
  */
 @Composable
 private fun AuthorAvatarButton(tweet: Tweet) {
-    val subscriptions by SubscriptionListStore.state.collectAsState()
     val handle = tweet.userHandle.replaceFirst("@", "")
-    val isSubscribed = subscriptions.isSubscribed(tweet.userHandle)
+    val isSubscribed by remember(tweet.userHandle) {
+        SubscriptionListStore.state
+            .map { it.isSubscribed(tweet.userHandle) }
+            .distinctUntilChanged()
+    }.collectAsState(initial = false)
     // True from the tap on "+" until the tick has faded.
     var followedHere by remember(tweet.userHandle) { mutableStateOf(false) }
     val isOwn = FollowBadgeLogic.isOwnAccount(tweet.userHandle, TwitterAccount.currentAccount?.screenName)
@@ -396,11 +417,22 @@ private fun AuthorAvatarButton(tweet: Tweet) {
     }
 }
 
+/**
+ * Post text with tappable URLs, mentions and hashtags. Used by the feed
+ * caption, the text-post card and replies, so a link behaves the same
+ * everywhere (and survives translation: see shownText).
+ */
 @Composable
-private fun TweetText(text: String) {
+internal fun LinkedTweetText(
+    text: String,
+    style: TextStyle,
+    modifier: Modifier = Modifier,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
+    textAlign: androidx.compose.ui.text.style.TextAlign? = null,
+    onNavigate: (() -> Unit)? = null,
+) {
     val context = LocalContext.current
-    var isExpanded by remember(text) { mutableStateOf(false) }
-
     val annotated = remember(text) {
         buildAnnotatedString {
             for (span in parseCaption(text)) {
@@ -410,13 +442,19 @@ private fun TweetText(text: String) {
                         LinkAnnotation.Clickable(
                             tag = "hashtag",
                             styles = TextLinkStyles(SpanStyle(color = LinkColor, fontWeight = FontWeight.SemiBold)),
-                        ) { NavigationStore.selectHashtag(span.target) },
+                        ) {
+                            onNavigate?.invoke()
+                            NavigationStore.selectHashtag(span.target)
+                        },
                     ) { append(span.text) }
                     CaptionSpan.Kind.MENTION -> withLink(
                         LinkAnnotation.Clickable(
                             tag = "mention",
                             styles = TextLinkStyles(SpanStyle(color = LinkColor, fontWeight = FontWeight.Medium)),
-                        ) { NavigationStore.selectUser(span.target) },
+                        ) {
+                            onNavigate?.invoke()
+                            NavigationStore.selectUser(span.target)
+                        },
                     ) { append(span.text) }
                     CaptionSpan.Kind.URL -> withLink(
                         LinkAnnotation.Clickable(
@@ -434,15 +472,27 @@ private fun TweetText(text: String) {
             }
         }
     }
+    Text(
+        annotated,
+        style = style,
+        modifier = modifier,
+        maxLines = maxLines,
+        overflow = overflow,
+        textAlign = textAlign,
+    )
+}
 
+@Composable
+private fun TweetText(text: String) {
+    var isExpanded by remember(text) { mutableStateOf(false) }
     Column {
-        Text(
-            annotated,
+        LinkedTweetText(
+            text,
             style = TextStyle(color = Color.White, fontSize = 14.sp, lineHeight = 1.35.em, shadow = FeedTextShadow),
             maxLines = if (isExpanded) Int.MAX_VALUE else 3,
             overflow = if (isExpanded) TextOverflow.Visible else TextOverflow.Ellipsis,
         )
-        if (!isExpanded && text.length > 100) {
+        if (!isExpanded && (text.length > 100 || text.contains('\n'))) {
             Text(
                 "Xem thêm",
                 modifier = Modifier
